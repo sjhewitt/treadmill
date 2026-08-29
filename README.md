@@ -66,6 +66,7 @@ auto_reconnect = true                 # reconnect when the treadmill sleeps and 
 ```
 
 `speeds` adds a menu section with one item per preset; click one to set that speed.
+Presets stay clickable while disconnected or while the belt is not running: the app then reconnects if needed, starts the belt, and sets that speed.
 Leave the list empty (the default) for no section.
 
 Placeholders: `{speed}` mph, `{kmh}` km/h, `{time}` elapsed M:SS, `{dist}` meters, `{mi}` miles, `{hr}` bpm, `{kcal}` machine calorie count, `{target}` target speed (`→3.0`).

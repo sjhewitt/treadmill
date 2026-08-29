@@ -59,6 +59,8 @@ pub enum CmdKind {
     Stop,
     Pause,
     SetSpeed(f64),
+    /// Start the belt (reconnecting first if disconnected), then set speed.
+    StartAt(f64),
     Bump(f64),
     Status,
     Info,
@@ -165,7 +167,7 @@ pub async fn run(mut rx: mpsc::UnboundedReceiver<Cmd>, on_update: OnUpdate) {
             }
             loop {
                 let Some(cmd) = rx.recv().await else { return };
-                if matches!(cmd.kind, CmdKind::Start) {
+                if matches!(cmd.kind, CmdKind::Start | CmdKind::StartAt(_)) {
                     carry.push(cmd);
                     enabled = true;
                     on_update(Update::Enabled(true));
@@ -290,7 +292,7 @@ pub async fn run(mut rx: mpsc::UnboundedReceiver<Cmd>, on_update: OnUpdate) {
                         cmd = rx.recv() => match cmd {
                             None => return,
                             Some(c) => {
-                                if matches!(c.kind, CmdKind::Start) {
+                                if matches!(c.kind, CmdKind::Start | CmdKind::StartAt(_)) {
                                     // Retry the connection now; run start on it.
                                     carry.push(c);
                                     break;
@@ -480,7 +482,7 @@ async fn watch(rx: &mut mpsc::UnboundedReceiver<Cmd>, on_update: &OnUpdate) -> W
         tokio::select! {
             cmd = rx.recv() => {
                 let Some(cmd) = cmd else { break WatchEnd::ChannelClosed };
-                if matches!(cmd.kind, CmdKind::Start) {
+                if matches!(cmd.kind, CmdKind::Start | CmdKind::StartAt(_)) {
                     on_update(Update::Note("reconnecting to start…".into()));
                     break WatchEnd::Enable(Some(cmd));
                 }
@@ -580,6 +582,43 @@ async fn handle(
                 set_belt(shared, on_update, Belt::Stopped);
             }
             format!("stop: {r}")
+        }
+        CmdKind::StartAt(mph) => {
+            if let Some(p) = pending.take() {
+                p.abort();
+            }
+            let start = run_op(session, ftms::OP_START, &[]).await;
+            if start == "SUCCESS" {
+                set_belt(shared, on_update, Belt::Running);
+            }
+            set_target(shared, on_update, Some(mph));
+            // The machine ignores a target sent during its start countdown
+            // and engages at its default 0.6 mph. Wait for the elapsed-time
+            // counter to tick — the belt is then actually moving — before
+            // sending the speed. Stop and new speed commands abort this.
+            let s = session.clone();
+            let sh = shared.clone();
+            let ou = on_update.clone();
+            *pending = Some(tokio::spawn(async move {
+                let initial = sh.lock().unwrap().snap.secs;
+                let engaged = async {
+                    loop {
+                        if sh.lock().unwrap().snap.secs != initial {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                };
+                // On timeout, try once anyway; the result lands in the note.
+                let _ = tokio::time::timeout(Duration::from_secs(15), engaged).await;
+                let raw = (mph * 100.0).round() as u16;
+                let r = match s.command(ftms::OP_SET_SPEED, &raw.to_le_bytes()).await {
+                    Ok(r) => r,
+                    Err(e) => format!("error: {e}"),
+                };
+                ou(Update::Note(format!("set {mph:.1} mph: {r}")));
+            }));
+            format!("start: {start} — setting {mph:.1} mph once the belt engages")
         }
         CmdKind::SetSpeed(mph) => {
             if let Some(p) = pending.take() {

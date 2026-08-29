@@ -25,6 +25,8 @@ enum UiEvent {
 
 /// Rebuild the preset-speed section (its own separator plus one item per
 /// speed, inserted after `anchor_id`) when the configured list changes.
+/// Presets stay enabled while disconnected: clicking one then reconnects,
+/// starts the belt, and sets that speed.
 fn sync_speed_menu(
     menu: &Menu,
     anchor_id: &MenuId,
@@ -32,7 +34,6 @@ fn sync_speed_menu(
     items: &mut Vec<MenuItem>,
     sep: &mut Option<PredefinedMenuItem>,
     built: &mut Vec<f64>,
-    enabled: bool,
 ) {
     let speeds: Vec<f64> = configured
         .iter()
@@ -58,7 +59,7 @@ fn sync_speed_menu(
         *sep = Some(s);
         pos += 1;
         for &mph in &speeds {
-            let it = MenuItem::new(format!("{mph} mph"), enabled, None);
+            let it = MenuItem::new(format!("{mph} mph"), true, None);
             let _ = menu.insert(&it, pos);
             items.push(it);
             pos += 1;
@@ -196,7 +197,6 @@ pub fn run() -> ! {
             &mut speed_presets,
             &mut speed_sep,
             &mut built_speeds,
-            connected,
         );
         let send = |kind: CmdKind| {
             let _ = cmd_tx.send(Cmd { kind, reply: None });
@@ -223,9 +223,6 @@ pub fn run() -> ! {
                             &start_item, &pause_item, &stop_item,
                             &up1_item, &dn1_item, &up5_item, &dn5_item,
                         ] {
-                            item.set_enabled(c);
-                        }
-                        for item in &speed_presets {
                             item.set_enabled(c);
                         }
                         if !c {
@@ -312,7 +309,13 @@ pub fn run() -> ! {
                 } else if let Some(pos) =
                     speed_presets.iter().position(|it| it.id() == id)
                 {
-                    send(CmdKind::SetSpeed(built_speeds[pos]));
+                    // With the belt running, a preset is just a speed change;
+                    // otherwise it (re)connects if needed and starts first.
+                    send(if connected && snap.belt == Belt::Running {
+                        CmdKind::SetSpeed(built_speeds[pos])
+                    } else {
+                        CmdKind::StartAt(built_speeds[pos])
+                    });
                 } else if id == connect_item.id() {
                     // The check item toggles itself on click; mirror its state.
                     send(CmdKind::SetEnabled(connect_item.is_checked()));
