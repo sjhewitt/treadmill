@@ -3,6 +3,7 @@
 //! is needed.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
@@ -126,6 +127,8 @@ pub fn run() -> ! {
     let mut connected = false;
     let mut snap = Snapshot::default();
     let mut target: Option<f64> = None;
+    // When the belt entered the stopped state, for the idle disconnect.
+    let mut stopped_since: Option<Instant> = None;
 
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -158,6 +161,7 @@ pub fn run() -> ! {
                             item.set_enabled(c);
                         }
                         if !c {
+                            stopped_since = None;
                             snap = Snapshot::default();
                             let title =
                                 config::expand(&cfg.get().title_connecting, &snap, None);
@@ -166,7 +170,22 @@ pub fn run() -> ! {
                             }
                         }
                     }
-                    Update::Speed(s) => snap = s,
+                    Update::Speed(s) => {
+                        snap = s;
+                        let mins = cfg.get().idle_disconnect_mins;
+                        if mins > 0.0 && snap.belt == Belt::Stopped {
+                            let since = *stopped_since.get_or_insert_with(Instant::now);
+                            if since.elapsed() >= Duration::from_secs_f64(mins * 60.0) {
+                                stopped_since = None;
+                                note_item.set_text(format!(
+                                    "idle for {mins} min — disconnected"
+                                ));
+                                send(CmdKind::SetEnabled(false));
+                            }
+                        } else {
+                            stopped_since = None;
+                        }
+                    }
                     Update::Target(t) => target = t,
                     Update::Note(msg) => note_item.set_text(&msg),
                     Update::Enabled(v) => {

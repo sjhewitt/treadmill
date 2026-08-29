@@ -17,6 +17,9 @@ pub struct Config {
     pub title_stopped: String,
     pub title_connecting: String,
     pub title_disabled: String,
+    /// Disconnect after the belt has been stopped this many minutes.
+    /// 0 keeps the connection open forever.
+    pub idle_disconnect_mins: f64,
 }
 
 impl Default for Config {
@@ -27,6 +30,7 @@ impl Default for Config {
             title_stopped: "🏃".into(),
             title_connecting: "🏃 …".into(),
             title_disabled: "🏃 💤".into(),
+            idle_disconnect_mins: 5.0,
         }
     }
 }
@@ -46,6 +50,11 @@ title_paused = "🏃 ⏸"
 title_stopped = "🏃"
 title_connecting = "🏃 …"
 title_disabled = "🏃 💤"
+
+# Disconnect when the belt has been stopped this many minutes, freeing the
+# treadmill for the phone app. 0 keeps the connection open forever.
+# Reconnect from the menubar or with 'treadmill connect on'.
+idle_disconnect_mins = 5
 "#;
 
 pub fn path() -> PathBuf {
@@ -181,5 +190,14 @@ mod tests {
         assert_eq!(c.title_stopped, d.title_stopped);
         assert_eq!(c.title_connecting, d.title_connecting);
         assert_eq!(c.title_disabled, d.title_disabled);
+        assert_eq!(c.idle_disconnect_mins, d.idle_disconnect_mins);
+    }
+
+    #[test]
+    fn idle_minutes_accepts_integer_and_float() {
+        let c: Config = toml::from_str("idle_disconnect_mins = 5").unwrap();
+        assert_eq!(c.idle_disconnect_mins, 5.0);
+        let c: Config = toml::from_str("idle_disconnect_mins = 0.5").unwrap();
+        assert_eq!(c.idle_disconnect_mins, 0.5);
     }
 }

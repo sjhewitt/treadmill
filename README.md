@@ -36,6 +36,8 @@ This frees the treadmill for the phone app.
 The menubar shows `title_disabled` while off.
 Re-check the item (or run `treadmill connect on`) to reconnect.
 
+The app also disconnects on its own when the belt has been stopped for `idle_disconnect_mins` (default 5; set 0 to keep the connection open forever).
+
 ### Menubar display
 
 The tray title is a template in `~/.treadmill.toml`.
@@ -48,6 +50,7 @@ title_paused = "🏃 ⏸"
 title_stopped = "🏃"
 title_connecting = "🏃 …"
 title_disabled = "🏃 💤"
+idle_disconnect_mins = 5              # auto-disconnect after 5 min stopped; 0 = never
 ```
 
 Placeholders: `{speed}` mph, `{kmh}` km/h, `{time}` elapsed M:SS, `{dist}` meters, `{mi}` miles, `{hr}` bpm, `{kcal}` machine calorie count, `{target}` target speed (`→3.0`).
