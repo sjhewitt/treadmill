@@ -51,7 +51,11 @@ title_stopped = "🏃"
 title_connecting = "🏃 …"
 title_disabled = "🏃 💤"
 idle_disconnect_mins = 5              # auto-disconnect after 5 min stopped; 0 = never
+speeds = [2.0, 2.8, 3.5]              # speed presets shown as a menu section, in mph
 ```
+
+`speeds` adds a menu section with one item per preset; click one to set that speed.
+Leave the list empty (the default) for no section.
 
 Placeholders: `{speed}` mph, `{kmh}` km/h, `{time}` elapsed M:SS, `{dist}` meters, `{mi}` miles, `{hr}` bpm, `{kcal}` machine calorie count, `{target}` target speed (`→3.0`).
 A placeholder with no data renders as nothing, and the leftover gap collapses.

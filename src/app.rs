@@ -11,7 +11,7 @@ use tao::event::{Event, StartCause};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
 use tokio::sync::mpsc;
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{TrayIcon, TrayIconBuilder};
 
 use crate::actor::{self, Belt, Cmd, CmdKind, Snapshot, Update};
@@ -21,6 +21,50 @@ enum UiEvent {
     Update(Update),
     Menu(MenuEvent),
     Hotkey(GlobalHotKeyEvent),
+}
+
+/// Rebuild the preset-speed section (its own separator plus one item per
+/// speed, inserted after `anchor_id`) when the configured list changes.
+fn sync_speed_menu(
+    menu: &Menu,
+    anchor_id: &MenuId,
+    configured: &[f64],
+    items: &mut Vec<MenuItem>,
+    sep: &mut Option<PredefinedMenuItem>,
+    built: &mut Vec<f64>,
+    enabled: bool,
+) {
+    let speeds: Vec<f64> = configured
+        .iter()
+        .copied()
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .collect();
+    if *built == speeds {
+        return;
+    }
+    for it in items.drain(..) {
+        let _ = menu.remove(&it);
+    }
+    if let Some(s) = sep.take() {
+        let _ = menu.remove(&s);
+    }
+    let anchor = menu.items().iter().position(|i| i.id() == anchor_id);
+    let Some(mut pos) = anchor.map(|p| p + 1) else {
+        return;
+    };
+    if !speeds.is_empty() {
+        let s = PredefinedMenuItem::separator();
+        let _ = menu.insert(&s, pos);
+        *sep = Some(s);
+        pos += 1;
+        for &mph in &speeds {
+            let it = MenuItem::new(format!("{mph} mph"), enabled, None);
+            let _ = menu.insert(&it, pos);
+            items.push(it);
+            pos += 1;
+        }
+    }
+    *built = speeds;
 }
 
 pub fn run() -> ! {
@@ -129,10 +173,31 @@ pub fn run() -> ! {
     let mut target: Option<f64> = None;
     // When the belt entered the stopped state, for the idle disconnect.
     let mut stopped_since: Option<Instant> = None;
+    // The preset-speed menu section, rebuilt when the config changes.
+    let mut speed_presets: Vec<MenuItem> = Vec::new();
+    let mut speed_sep: Option<PredefinedMenuItem> = None;
+    let mut built_speeds: Vec<f64> = Vec::new();
+    let mut quitting = false;
 
     event_loop.run(move |event, _, control_flow| {
-        *control_flow = ControlFlow::Wait;
+        // Wake once a second so config edits apply even while idle.
+        // Never overwrite a pending exit.
+        *control_flow = if quitting {
+            ControlFlow::Exit
+        } else {
+            ControlFlow::WaitUntil(Instant::now() + Duration::from_secs(1))
+        };
         let _ = &hotkeys; // keep registrations alive for the app lifetime
+        let speeds = cfg.get().speeds.clone();
+        sync_speed_menu(
+            &menu,
+            dn5_item.id(),
+            &speeds,
+            &mut speed_presets,
+            &mut speed_sep,
+            &mut built_speeds,
+            connected,
+        );
         let send = |kind: CmdKind| {
             let _ = cmd_tx.send(Cmd { kind, reply: None });
         };
@@ -158,6 +223,9 @@ pub fn run() -> ! {
                             &start_item, &pause_item, &stop_item,
                             &up1_item, &dn1_item, &up5_item, &dn5_item,
                         ] {
+                            item.set_enabled(c);
+                        }
+                        for item in &speed_presets {
                             item.set_enabled(c);
                         }
                         if !c {
@@ -218,6 +286,7 @@ pub fn run() -> ! {
                 let id = e.id();
                 if id == quit_item.id() {
                     let _ = std::fs::remove_file(ipc::socket_path());
+                    quitting = true;
                     *control_flow = ControlFlow::Exit;
                 } else if id == start_item.id() {
                     send(CmdKind::Start);
@@ -233,6 +302,10 @@ pub fn run() -> ! {
                     send(CmdKind::Bump(0.5));
                 } else if id == dn5_item.id() {
                     send(CmdKind::Bump(-0.5));
+                } else if let Some(pos) =
+                    speed_presets.iter().position(|it| it.id() == id)
+                {
+                    send(CmdKind::SetSpeed(built_speeds[pos]));
                 } else if id == connect_item.id() {
                     // The check item toggles itself on click; mirror its state.
                     send(CmdKind::SetEnabled(connect_item.is_checked()));

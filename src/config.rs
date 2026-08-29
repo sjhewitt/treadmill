@@ -20,6 +20,8 @@ pub struct Config {
     /// Disconnect after the belt has been stopped this many minutes.
     /// 0 keeps the connection open forever.
     pub idle_disconnect_mins: f64,
+    /// Speed presets shown as a menu section, in mph.
+    pub speeds: Vec<f64>,
 }
 
 impl Default for Config {
@@ -31,6 +33,7 @@ impl Default for Config {
             title_connecting: "🏃 …".into(),
             title_disabled: "🏃 💤".into(),
             idle_disconnect_mins: 5.0,
+            speeds: Vec::new(),
         }
     }
 }
@@ -55,6 +58,10 @@ title_disabled = "🏃 💤"
 # treadmill for the phone app. 0 keeps the connection open forever.
 # Reconnect from the menubar or with 'treadmill connect on'.
 idle_disconnect_mins = 5
+
+# Speed presets shown as a menu section, in mph.
+# Example: speeds = [2.0, 2.8, 3.5]
+speeds = []
 "#;
 
 pub fn path() -> PathBuf {
@@ -191,6 +198,13 @@ mod tests {
         assert_eq!(c.title_connecting, d.title_connecting);
         assert_eq!(c.title_disabled, d.title_disabled);
         assert_eq!(c.idle_disconnect_mins, d.idle_disconnect_mins);
+        assert_eq!(c.speeds, d.speeds);
+    }
+
+    #[test]
+    fn speeds_accept_integers_and_floats() {
+        let c: Config = toml::from_str("speeds = [2, 2.8, 3.5]").unwrap();
+        assert_eq!(c.speeds, vec![2.0, 2.8, 3.5]);
     }
 
     #[test]
