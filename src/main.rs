@@ -12,6 +12,7 @@ mod ble;
 mod config;
 mod ftms;
 mod ipc;
+mod stats;
 
 use std::time::Duration;
 
@@ -55,6 +56,12 @@ enum Command {
     },
     /// Show belt state and speed
     Status,
+    /// Show recorded usage: daily totals and today's hourly breakdown
+    Stats {
+        /// Days of daily history to show
+        #[arg(long, default_value_t = 7)]
+        days: u32,
+    },
     /// Show device info and the supported speed range
     Info,
 }
@@ -68,13 +75,72 @@ fn main() -> Result<()> {
             #[cfg(not(target_os = "macos"))]
             anyhow::bail!("the menubar app is macOS-only; use a subcommand");
         }
+        // Stats reads the database directly; no app or treadmill needed.
+        Some(Command::Stats { days }) => print_stats(days),
         Some(cmd) => tokio::runtime::Runtime::new()?.block_on(cli_main(cmd)),
     }
 }
 
+fn fmt_hms(secs: i64) -> String {
+    if secs >= 3600 {
+        format!("{}:{:02}:{:02}", secs / 3600, secs % 3600 / 60, secs % 60)
+    } else {
+        format!("{}:{:02}", secs / 60, secs % 60)
+    }
+}
+
+fn print_stats(days: u32) -> Result<()> {
+    let path = stats::db_path();
+    if !path.exists() {
+        println!(
+            "No stats yet — the menubar app records usage to {}.",
+            path.display()
+        );
+        return Ok(());
+    }
+    let conn = stats::open_db()?;
+    let daily = stats::daily(&conn, days)?;
+    if daily.is_empty() {
+        println!("No sessions recorded yet.");
+        return Ok(());
+    }
+    println!("Daily (last {days} days):");
+    for d in &daily {
+        let mi = d.meters as f64 / 1609.344;
+        let avg_mph = if d.seconds > 0 {
+            d.meters as f64 / d.seconds as f64 * 3600.0 / 1609.344
+        } else {
+            0.0
+        };
+        println!(
+            "  {}  {:>8}  {:>5.2} mi  avg {:.1} mph  max {:.1} mph  {} session{}",
+            d.day,
+            fmt_hms(d.seconds),
+            mi,
+            avg_mph,
+            d.max_kmh / ftms::KMH_PER_MPH,
+            d.sessions,
+            if d.sessions == 1 { "" } else { "s" },
+        );
+    }
+    let hours = stats::hourly_today(&conn)?;
+    if !hours.is_empty() {
+        println!("Today by hour:");
+        for h in &hours {
+            println!(
+                "  {}  {:>8}  {:>5.2} mi",
+                h.hour,
+                fmt_hms(h.seconds),
+                h.meters as f64 / 1609.344
+            );
+        }
+    }
+    Ok(())
+}
+
 async fn cli_main(cmd: Command) -> Result<()> {
     let line = match &cmd {
-        Command::Menubar => unreachable!(),
+        Command::Menubar | Command::Stats { .. } => unreachable!(),
         Command::Start => "start".to_string(),
         Command::Stop => "stop".to_string(),
         Command::Pause => "pause".to_string(),
@@ -104,7 +170,7 @@ async fn direct(cmd: Command) -> Result<()> {
     .await?;
 
     match cmd {
-        Command::Menubar | Command::Connect { .. } => unreachable!(),
+        Command::Menubar | Command::Connect { .. } | Command::Stats { .. } => unreachable!(),
         Command::Start => println!("start: {}", session.command(ftms::OP_START, &[]).await?),
         Command::Stop => println!(
             "stop: {}",

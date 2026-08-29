@@ -84,12 +84,31 @@ treadmill connect off    # menubar app: disconnect and stop scanning
 treadmill connect on     # menubar app: reconnect
 treadmill connect watch  # menubar app: disconnect, reconnect when the treadmill returns
 treadmill status
+treadmill stats          # daily totals and today's hourly breakdown
 treadmill info
 ```
 
 The treadmill accepts one BLE central at a time.
 When the menubar app is running, the CLI sends the command to it over a Unix socket (`~/.treadmill.sock`).
 When the app is not running, the CLI connects to the treadmill directly.
+
+## Usage tracking
+
+The menubar app records belt use to a SQLite database at `~/.treadmill.db`.
+A session opens when the belt starts and closes when it stops, when a new workout starts on the console, or when the connection drops.
+While a session is open, the app writes an interval row about once a minute with the belt-moving seconds, distance, and average and maximum speed for that minute.
+Hourly and daily stats aggregate the interval rows, so time and distance land in the hour they happened in even when one session spans several hours.
+
+`treadmill stats` prints daily totals for the last 7 days (`--days N` for more) and today's hourly breakdown.
+It reads the database directly, so it works while the app runs and does not touch the treadmill.
+The database is the data source for a future stats screen.
+
+Tables:
+
+- `sessions` — one row per belt run: `started_at`, `ended_at`, `seconds` (belt-moving), `meters`, `max_kmh`, `kcal` (machine count).
+- `intervals` — the per-minute rows: `session_id`, `started_at`, `ended_at`, `seconds`, `meters`, `avg_kmh`, `max_kmh`.
+
+Timestamps are unix seconds.
 
 ## Permissions
 

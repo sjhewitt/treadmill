@@ -140,6 +140,7 @@ enum WatchEnd {
 /// Connect, serve commands, reconnect on disconnect. Returns when the
 /// command channel closes (app shutdown).
 pub async fn run(mut rx: mpsc::UnboundedReceiver<Cmd>, on_update: OnUpdate) {
+    let recorder = crate::stats::Recorder::start();
     let mut enabled = true;
     let mut watching = false;
     // Commands accepted while disabled that should run once connected:
@@ -201,7 +202,8 @@ pub async fn run(mut rx: mpsc::UnboundedReceiver<Cmd>, on_update: OnUpdate) {
         let data_cb = {
             let shared = shared.clone();
             let ou = on_update.clone();
-            move |d: ftms::Data| on_data(&shared, &ou, d)
+            let rec = recorder.clone();
+            move |d: ftms::Data| on_data(&shared, &ou, &rec, d)
         };
         // Read commands while the scan runs, so a disable applies at once.
         // Other commands queue up and run when the connection lands,
@@ -254,9 +256,12 @@ pub async fn run(mut rx: mpsc::UnboundedReceiver<Cmd>, on_update: OnUpdate) {
                     msg: format!("Connected to {}", ftms::NAME),
                 });
                 let session = Arc::new(session);
-                match serve(session.clone(), &mut rx, disconnected, &shared, &on_update, queued)
-                    .await
-                {
+                let end = serve(session.clone(), &mut rx, disconnected, &shared, &on_update, queued)
+                    .await;
+                // No more notifications are coming; close any open stats
+                // session so its tail is written out.
+                recorder.disconnected();
+                match end {
                     ServeEnd::ChannelClosed => return,
                     ServeEnd::Disabled => {
                         session.disconnect().await;
@@ -324,7 +329,12 @@ pub async fn run(mut rx: mpsc::UnboundedReceiver<Cmd>, on_update: OnUpdate) {
     }
 }
 
-fn on_data(shared: &Mutex<Shared>, on_update: &OnUpdate, d: ftms::Data) {
+fn on_data(
+    shared: &Mutex<Shared>,
+    on_update: &OnUpdate,
+    recorder: &crate::stats::Recorder,
+    d: ftms::Data,
+) {
     let (snap, target_cleared) = {
         let mut s = shared.lock().unwrap();
         let now = Instant::now();
@@ -383,6 +393,7 @@ fn on_data(shared: &Mutex<Shared>, on_update: &OnUpdate, d: ftms::Data) {
     if target_cleared {
         on_update(Update::Target(None));
     }
+    recorder.data(snap.clone());
     on_update(Update::Speed(snap));
 }
 

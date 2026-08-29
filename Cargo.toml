@@ -10,6 +10,7 @@ anyhow = "1"
 btleplug = "0.11"
 clap = { version = "4", features = ["derive"] }
 futures = "0.3"
+rusqlite = { version = "0.40.2", features = ["bundled"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"] }
 uuid = "1"
 
