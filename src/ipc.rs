@@ -32,6 +32,11 @@ pub fn parse(line: &str) -> Result<CmdKind> {
         Some("pause") => CmdKind::Pause,
         Some("status") => CmdKind::Status,
         Some("info") => CmdKind::Info,
+        Some("connect") => match it.next() {
+            Some("on") => CmdKind::SetEnabled(true),
+            Some("off") => CmdKind::SetEnabled(false),
+            other => bail!("connect needs on|off, got {other:?}"),
+        },
         Some("speed") => CmdKind::SetSpeed(value(&mut it, "speed")?),
         Some("bump") => CmdKind::Bump(value(&mut it, "bump")?),
         other => bail!("unknown command {other:?}"),

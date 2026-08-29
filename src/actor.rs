@@ -55,6 +55,10 @@ pub enum CmdKind {
     Bump(f64),
     Status,
     Info,
+    /// Enable or disable the treadmill connection. While disabled, the app
+    /// holds no BLE connection and does not scan, so the treadmill is free
+    /// for the phone app.
+    SetEnabled(bool),
 }
 
 pub struct Cmd {
@@ -79,6 +83,7 @@ pub enum Update {
     Speed(Snapshot),
     Target(Option<f64>),
     Note(String),
+    Enabled(bool),
 }
 
 pub type OnUpdate = Arc<dyn Fn(Update) + Send + Sync>;
@@ -104,10 +109,44 @@ fn round1(x: f64) -> f64 {
     (x * 10.0).round() / 10.0
 }
 
+enum ServeEnd {
+    ChannelClosed,
+    Disconnected,
+    Disabled,
+}
+
 /// Connect, serve commands, reconnect on disconnect. Returns when the
 /// command channel closes (app shutdown).
 pub async fn run(mut rx: mpsc::UnboundedReceiver<Cmd>, on_update: OnUpdate) {
-    loop {
+    let mut enabled = true;
+    'outer: loop {
+        if !enabled {
+            on_update(Update::Connection {
+                connected: false,
+                msg: "Connection disabled".into(),
+            });
+            on_update(Update::Enabled(false));
+            loop {
+                let Some(Cmd { kind, reply }) = rx.recv().await else { return };
+                let text = match kind {
+                    CmdKind::SetEnabled(v) => {
+                        enabled = v;
+                        if v { "connecting…" } else { "already disabled" }.to_string()
+                    }
+                    CmdKind::Status => "connection disabled".to_string(),
+                    _ => "connection disabled — enable it in the menubar \
+                          or run 'treadmill connect on'"
+                        .to_string(),
+                };
+                if let Some(r) = reply {
+                    let _ = r.send(text);
+                }
+                if enabled {
+                    on_update(Update::Enabled(true));
+                    continue 'outer;
+                }
+            }
+        }
         on_update(Update::Connection {
             connected: false,
             msg: format!("Connecting to {}…", ftms::NAME),
@@ -118,25 +157,72 @@ pub async fn run(mut rx: mpsc::UnboundedReceiver<Cmd>, on_update: OnUpdate) {
             let ou = on_update.clone();
             move |d: ftms::Data| on_data(&shared, &ou, d)
         };
-        match Session::connect(Duration::from_secs(20), data_cb).await {
+        // Read commands while the scan runs, so a disable applies at once.
+        // Other commands queue up and run when the connection lands.
+        let mut queued: Vec<Cmd> = Vec::new();
+        let outcome = {
+            let connect = Session::connect(Duration::from_secs(20), data_cb);
+            tokio::pin!(connect);
+            loop {
+                tokio::select! {
+                    res = &mut connect => break Some(res),
+                    cmd = rx.recv() => match cmd {
+                        None => return,
+                        Some(Cmd { kind: CmdKind::SetEnabled(v), reply }) => {
+                            if let Some(r) = reply {
+                                let _ = r.send(
+                                    if v { "already enabled" } else { "disabled" }.to_string(),
+                                );
+                            }
+                            if !v {
+                                enabled = false;
+                                break None; // drops the connect future, ending the scan
+                            }
+                        }
+                        Some(c) => queued.push(c),
+                    }
+                }
+            }
+        };
+        let Some(outcome) = outcome else {
+            for c in queued {
+                if let Some(r) = c.reply {
+                    let _ = r.send("connection disabled".to_string());
+                }
+            }
+            continue 'outer;
+        };
+        match outcome {
             Ok((session, disconnected)) => {
                 on_update(Update::Connection {
                     connected: true,
                     msg: format!("Connected to {}", ftms::NAME),
                 });
-                if serve(Arc::new(session), &mut rx, disconnected, &shared, &on_update).await {
-                    return;
+                let session = Arc::new(session);
+                match serve(session.clone(), &mut rx, disconnected, &shared, &on_update, queued)
+                    .await
+                {
+                    ServeEnd::ChannelClosed => return,
+                    ServeEnd::Disabled => {
+                        session.disconnect().await;
+                        enabled = false;
+                    }
+                    ServeEnd::Disconnected => on_update(Update::Connection {
+                        connected: false,
+                        msg: "Disconnected — reconnecting…".into(),
+                    }),
                 }
-                on_update(Update::Connection {
-                    connected: false,
-                    msg: "Disconnected — reconnecting…".into(),
-                });
             }
             Err(e) => {
                 on_update(Update::Connection {
                     connected: false,
                     msg: format!("Not connected: {e}"),
                 });
+                for c in queued {
+                    if let Some(r) = c.reply {
+                        let _ = r.send(format!("not connected: {e}"));
+                    }
+                }
                 // Answer commands with an error until the next scan attempt.
                 let retry = tokio::time::sleep(Duration::from_secs(5));
                 tokio::pin!(retry);
@@ -146,8 +232,17 @@ pub async fn run(mut rx: mpsc::UnboundedReceiver<Cmd>, on_update: OnUpdate) {
                         cmd = rx.recv() => match cmd {
                             None => return,
                             Some(c) => {
+                                let text = if let CmdKind::SetEnabled(v) = c.kind {
+                                    enabled = v;
+                                    if v { "already enabled" } else { "disabled" }.to_string()
+                                } else {
+                                    format!("not connected: {e}")
+                                };
                                 if let Some(r) = c.reply {
-                                    let _ = r.send(format!("not connected: {e}"));
+                                    let _ = r.send(text);
+                                }
+                                if !enabled {
+                                    continue 'outer;
                                 }
                             }
                         }
@@ -232,26 +327,49 @@ fn set_belt(shared: &Mutex<Shared>, on_update: &OnUpdate, belt: Belt) {
     on_update(Update::Speed(snap));
 }
 
-/// Serve commands until disconnect (false) or channel close (true).
+/// Serve commands until disconnect, disable, or channel close. Commands in
+/// `queued` arrived while the connection was being made and run first.
 async fn serve(
     session: Arc<Session>,
     rx: &mut mpsc::UnboundedReceiver<Cmd>,
     mut disconnected: oneshot::Receiver<()>,
     shared: &Arc<Mutex<Shared>>,
     on_update: &OnUpdate,
-) -> bool {
+    queued: Vec<Cmd>,
+) -> ServeEnd {
     let mut pending: Option<JoinHandle<()>> = None;
+    let mut queued = std::collections::VecDeque::from(queued);
     loop {
-        tokio::select! {
-            _ = &mut disconnected => return false,
-            cmd = rx.recv() => {
-                let Some(Cmd { kind, reply }) = cmd else { return true };
-                let text = handle(&session, shared, on_update, &mut pending, kind).await;
-                on_update(Update::Note(text.clone()));
-                if let Some(r) = reply {
-                    let _ = r.send(text);
-                }
+        let cmd = match queued.pop_front() {
+            Some(c) => c,
+            None => tokio::select! {
+                _ = &mut disconnected => return ServeEnd::Disconnected,
+                cmd = rx.recv() => match cmd {
+                    None => return ServeEnd::ChannelClosed,
+                    Some(c) => c,
+                },
+            },
+        };
+        let Cmd { kind, reply } = cmd;
+        if let CmdKind::SetEnabled(v) = kind {
+            if let Some(r) = reply {
+                let _ = r.send(
+                    if v { "already connected" } else { "disconnecting" }.to_string(),
+                );
             }
+            if !v {
+                if let Some(p) = pending.take() {
+                    p.abort();
+                }
+                set_target(shared, on_update, None);
+                return ServeEnd::Disabled;
+            }
+            continue;
+        }
+        let text = handle(&session, shared, on_update, &mut pending, kind).await;
+        on_update(Update::Note(text.clone()));
+        if let Some(r) = reply {
+            let _ = r.send(text);
         }
     }
 }
@@ -368,6 +486,8 @@ async fn handle(
             Ok(t) => t,
             Err(e) => format!("info error: {e}"),
         },
+        // Intercepted by serve() and the disabled/retry loops in run().
+        CmdKind::SetEnabled(_) => unreachable!("handled before dispatch"),
     }
 }
 

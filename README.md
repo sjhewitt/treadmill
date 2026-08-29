@@ -31,6 +31,11 @@ Global hotkeys (Carbon hotkeys; no Accessibility permission needed):
 
 Speed bumps clamp to 0.6–6.0 mph and debounce for 300 ms, like the Python `watch` mode.
 
+Uncheck "Connect to Treadmill" in the menu (or run `treadmill connect off`) to drop the BLE connection and stop scanning.
+This frees the treadmill for the phone app.
+The menubar shows `title_disabled` while off.
+Re-check the item (or run `treadmill connect on`) to reconnect.
+
 ### Menubar display
 
 The tray title is a template in `~/.treadmill.toml`.
@@ -42,6 +47,7 @@ title_running = "🏃 {speed} {time}"   # e.g. "🏃 2.8 12:34"
 title_paused = "🏃 ⏸"
 title_stopped = "🏃"
 title_connecting = "🏃 …"
+title_disabled = "🏃 💤"
 ```
 
 Placeholders: `{speed}` mph, `{kmh}` km/h, `{time}` elapsed M:SS, `{dist}` meters, `{mi}` miles, `{hr}` bpm, `{kcal}` machine calorie count, `{target}` target speed (`→3.0`).
@@ -55,6 +61,8 @@ treadmill stop
 treadmill pause
 treadmill speed 2.8      # mph, as shown on the console
 treadmill bump -0.5      # adjust target by a delta
+treadmill connect off    # menubar app: disconnect and stop scanning
+treadmill connect on     # menubar app: reconnect
 treadmill status
 treadmill info
 ```

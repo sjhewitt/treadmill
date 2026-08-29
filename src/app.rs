@@ -10,7 +10,7 @@ use tao::event::{Event, StartCause};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
 use tokio::sync::mpsc;
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{TrayIcon, TrayIconBuilder};
 
 use crate::actor::{self, Belt, Cmd, CmdKind, Snapshot, Update};
@@ -56,13 +56,15 @@ pub fn run() -> ! {
     let conn_item = MenuItem::new("Connecting…", false, None);
     let speed_item = MenuItem::new("Speed: —", false, None);
     let note_item = MenuItem::new("Ready", false, None);
-    let start_item = MenuItem::new("Start\t⌃⌥⌘S", true, None);
-    let pause_item = MenuItem::new("Pause\t⌃⌥⌘P", true, None);
-    let stop_item = MenuItem::new("Stop\t⌃⌥⌘X", true, None);
-    let up1_item = MenuItem::new("Faster +0.1\t⌃⌥⌘↑", true, None);
-    let dn1_item = MenuItem::new("Slower −0.1\t⌃⌥⌘↓", true, None);
-    let up5_item = MenuItem::new("Faster +0.5\t⌃⌥⌘→", true, None);
-    let dn5_item = MenuItem::new("Slower −0.5\t⌃⌥⌘←", true, None);
+    // Control items start disabled; they enable once the treadmill connects.
+    let start_item = MenuItem::new("Start\t⌃⌥⌘S", false, None);
+    let pause_item = MenuItem::new("Pause\t⌃⌥⌘P", false, None);
+    let stop_item = MenuItem::new("Stop\t⌃⌥⌘X", false, None);
+    let up1_item = MenuItem::new("Faster +0.1\t⌃⌥⌘↑", false, None);
+    let dn1_item = MenuItem::new("Slower −0.1\t⌃⌥⌘↓", false, None);
+    let up5_item = MenuItem::new("Faster +0.5\t⌃⌥⌘→", false, None);
+    let dn5_item = MenuItem::new("Slower −0.5\t⌃⌥⌘←", false, None);
+    let connect_item = CheckMenuItem::new("Connect to Treadmill", true, true, None);
     let settings_item = MenuItem::new("Menubar Display…", true, None);
     let quit_item = MenuItem::new("Quit Treadmill", true, None);
     menu.append_items(&[
@@ -79,6 +81,7 @@ pub fn run() -> ! {
         &up5_item,
         &dn5_item,
         &PredefinedMenuItem::separator(),
+        &connect_item,
         &settings_item,
         &quit_item,
     ])
@@ -148,6 +151,12 @@ pub fn run() -> ! {
                     Update::Connection { connected: c, msg } => {
                         connected = c;
                         conn_item.set_text(&msg);
+                        for item in [
+                            &start_item, &pause_item, &stop_item,
+                            &up1_item, &dn1_item, &up5_item, &dn5_item,
+                        ] {
+                            item.set_enabled(c);
+                        }
                         if !c {
                             snap = Snapshot::default();
                             let title =
@@ -160,6 +169,15 @@ pub fn run() -> ! {
                     Update::Speed(s) => snap = s,
                     Update::Target(t) => target = t,
                     Update::Note(msg) => note_item.set_text(&msg),
+                    Update::Enabled(v) => {
+                        connect_item.set_checked(v);
+                        if !v {
+                            let title = config::expand(&cfg.get().title_disabled, &snap, None);
+                            if let Some(t) = &tray {
+                                t.set_title(Some(&title));
+                            }
+                        }
+                    }
                 }
                 if connected {
                     // The machine reports a stale speed while paused; show 0.
@@ -196,6 +214,9 @@ pub fn run() -> ! {
                     send(CmdKind::Bump(0.5));
                 } else if id == dn5_item.id() {
                     send(CmdKind::Bump(-0.5));
+                } else if id == connect_item.id() {
+                    // The check item toggles itself on click; mirror its state.
+                    send(CmdKind::SetEnabled(connect_item.is_checked()));
                 } else if id == settings_item.id() {
                     config::write_default_if_missing();
                     let _ = std::process::Command::new("open")

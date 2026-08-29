@@ -83,6 +83,11 @@ impl Session {
         Ok((session, disc_rx))
     }
 
+    /// Drop the BLE connection so another central can take the treadmill.
+    pub async fn disconnect(&self) {
+        let _ = self.peripheral.disconnect().await;
+    }
+
     /// Write an opcode to the control point and wait for its indication.
     pub async fn command(&self, opcode: u8, params: &[u8]) -> Result<String> {
         let mut rx = self.resp_rx.lock().await;

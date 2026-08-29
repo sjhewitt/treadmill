@@ -16,6 +16,7 @@ pub struct Config {
     pub title_paused: String,
     pub title_stopped: String,
     pub title_connecting: String,
+    pub title_disabled: String,
 }
 
 impl Default for Config {
@@ -25,6 +26,7 @@ impl Default for Config {
             title_paused: "🏃 ⏸".into(),
             title_stopped: "🏃".into(),
             title_connecting: "🏃 …".into(),
+            title_disabled: "🏃 💤".into(),
         }
     }
 }
@@ -43,6 +45,7 @@ title_running = "🏃 {speed}"
 title_paused = "🏃 ⏸"
 title_stopped = "🏃"
 title_connecting = "🏃 …"
+title_disabled = "🏃 💤"
 "#;
 
 pub fn path() -> PathBuf {
@@ -177,5 +180,6 @@ mod tests {
         assert_eq!(c.title_paused, d.title_paused);
         assert_eq!(c.title_stopped, d.title_stopped);
         assert_eq!(c.title_connecting, d.title_connecting);
+        assert_eq!(c.title_disabled, d.title_disabled);
     }
 }

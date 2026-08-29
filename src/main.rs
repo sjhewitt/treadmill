@@ -46,6 +46,11 @@ enum Command {
     /// Adjust target speed by a delta in mph (e.g. 0.1 or -0.5)
     #[command(allow_negative_numbers = true)]
     Bump { delta: f64 },
+    /// Enable or disable the menubar app's treadmill connection
+    Connect {
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+    },
     /// Show belt state and speed
     Status,
     /// Show device info and the supported speed range
@@ -73,12 +78,16 @@ async fn cli_main(cmd: Command) -> Result<()> {
         Command::Pause => "pause".to_string(),
         Command::Speed { mph } => format!("speed {mph}"),
         Command::Bump { delta } => format!("bump {delta}"),
+        Command::Connect { state } => format!("connect {state}"),
         Command::Status => "status".to_string(),
         Command::Info => "info".to_string(),
     };
     if let Some(reply) = ipc::request(&line).await? {
         println!("{reply}");
         return Ok(());
+    }
+    if matches!(cmd, Command::Connect { .. }) {
+        anyhow::bail!("the menubar app is not running — nothing to enable or disable");
     }
     direct(cmd).await
 }
@@ -93,7 +102,7 @@ async fn direct(cmd: Command) -> Result<()> {
     .await?;
 
     match cmd {
-        Command::Menubar => unreachable!(),
+        Command::Menubar | Command::Connect { .. } => unreachable!(),
         Command::Start => println!("start: {}", session.command(ftms::OP_START, &[]).await?),
         Command::Stop => println!(
             "stop: {}",
