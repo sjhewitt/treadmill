@@ -1,0 +1,76 @@
+# Treadmill
+
+Rust menubar app and CLI for a FitShow/FTMS treadmill (FS-846344).
+It is a port of `treadmill.py`.
+
+## Build
+
+```sh
+./make-app.sh                 # builds dist/Treadmill.app
+cp -R dist/Treadmill.app /Applications/
+ln -sf /Applications/Treadmill.app/Contents/MacOS/treadmill /usr/local/bin/treadmill
+```
+
+`cargo build --release` alone gives a plain binary at `target/release/treadmill`.
+
+## Menubar app
+
+Run `Treadmill.app`, or `treadmill` with no arguments.
+The tray title shows the live belt state: `🏃 2.8` (mph) while running, `🏃 ⏸` when paused, `🏃 …` while connecting.
+The app keeps one BLE connection open and reconnects when the treadmill drops it.
+
+Global hotkeys (Carbon hotkeys; no Accessibility permission needed):
+
+| Keys | Action |
+| --- | --- |
+| ⌃⌥⌘S | start |
+| ⌃⌥⌘P | pause |
+| ⌃⌥⌘X | stop |
+| ⌃⌥⌘↑ / ⌃⌥⌘↓ | speed ±0.1 mph |
+| ⌃⌥⌘→ / ⌃⌥⌘← | speed ±0.5 mph |
+
+Speed bumps clamp to 0.6–6.0 mph and debounce for 300 ms, like the Python `watch` mode.
+
+### Menubar display
+
+The tray title is a template in `~/.treadmill.toml`.
+The app writes the file with defaults on first launch, and the "Menubar Display…" menu item opens it.
+The app re-reads the file when it changes; edits apply within a second.
+
+```toml
+title_running = "🏃 {speed} {time}"   # e.g. "🏃 2.8 12:34"
+title_paused = "🏃 ⏸"
+title_stopped = "🏃"
+title_connecting = "🏃 …"
+```
+
+Placeholders: `{speed}` mph, `{kmh}` km/h, `{time}` elapsed M:SS, `{dist}` meters, `{mi}` miles, `{hr}` bpm, `{kcal}` machine calorie count, `{target}` target speed (`→3.0`).
+A placeholder with no data renders as nothing, and the leftover gap collapses.
+
+## CLI
+
+```sh
+treadmill start
+treadmill stop
+treadmill pause
+treadmill speed 2.8      # mph, as shown on the console
+treadmill bump -0.5      # adjust target by a delta
+treadmill status
+treadmill info
+```
+
+The treadmill accepts one BLE central at a time.
+When the menubar app is running, the CLI sends the command to it over a Unix socket (`~/.treadmill.sock`).
+When the app is not running, the CLI connects to the treadmill directly.
+
+## Permissions
+
+macOS asks for Bluetooth access on first use.
+For the app bundle, the grant attaches to `Treadmill.app` (the ad-hoc code signature in `make-app.sh` keeps it stable across rebuilds).
+For direct terminal use, the grant attaches to your terminal app.
+
+## Notes
+
+- This firmware takes Set Target Speed in 0.01 mph (matching the console display) but reports Treadmill Data in 0.01 km/h per the FTMS spec.
+- The firmware sends no machine status events, so belt state (running/paused/stopped) is inferred from the elapsed-time counter: it ticks once per second while running and freezes otherwise.
+- The Python versions of `watch` (terminal dashboard with calorie estimate) and `events` (raw FTMS logging) were not ported; the menubar shows live speed instead. `treadmill.py` still works for those.

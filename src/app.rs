@@ -1,0 +1,215 @@
+//! macOS menubar app: tray icon with live speed, menu, and global hotkeys.
+//! Hotkeys use Carbon RegisterEventHotKey, so no Accessibility permission
+//! is needed.
+
+use std::sync::Arc;
+
+use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+use tao::event::{Event, StartCause};
+use tao::event_loop::{ControlFlow, EventLoopBuilder};
+use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
+use tokio::sync::mpsc;
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{TrayIcon, TrayIconBuilder};
+
+use crate::actor::{self, Belt, Cmd, CmdKind, Snapshot, Update};
+use crate::{config, ftms, ipc};
+
+enum UiEvent {
+    Update(Update),
+    Menu(MenuEvent),
+    Hotkey(GlobalHotKeyEvent),
+}
+
+pub fn run() -> ! {
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<Cmd>();
+
+    let mut event_loop = EventLoopBuilder::<UiEvent>::with_user_event().build();
+    event_loop.set_activation_policy(ActivationPolicy::Accessory); // no Dock icon
+    let proxy = event_loop.create_proxy();
+
+    // BLE actor and IPC server run on a background tokio runtime.
+    {
+        let proxy = proxy.clone();
+        let ipc_tx = cmd_tx.clone();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime");
+            rt.block_on(async move {
+                tokio::spawn(async move {
+                    if let Err(e) = ipc::serve(ipc_tx).await {
+                        eprintln!("ipc server: {e}");
+                    }
+                });
+                let on_update: actor::OnUpdate = Arc::new(move |u| {
+                    let _ = proxy.send_event(UiEvent::Update(u));
+                });
+                actor::run(cmd_rx, on_update).await;
+            });
+        });
+    }
+
+    let menu = Menu::new();
+    let conn_item = MenuItem::new("Connecting…", false, None);
+    let speed_item = MenuItem::new("Speed: —", false, None);
+    let note_item = MenuItem::new("Ready", false, None);
+    let start_item = MenuItem::new("Start\t⌃⌥⌘S", true, None);
+    let pause_item = MenuItem::new("Pause\t⌃⌥⌘P", true, None);
+    let stop_item = MenuItem::new("Stop\t⌃⌥⌘X", true, None);
+    let up1_item = MenuItem::new("Faster +0.1\t⌃⌥⌘↑", true, None);
+    let dn1_item = MenuItem::new("Slower −0.1\t⌃⌥⌘↓", true, None);
+    let up5_item = MenuItem::new("Faster +0.5\t⌃⌥⌘→", true, None);
+    let dn5_item = MenuItem::new("Slower −0.5\t⌃⌥⌘←", true, None);
+    let settings_item = MenuItem::new("Menubar Display…", true, None);
+    let quit_item = MenuItem::new("Quit Treadmill", true, None);
+    menu.append_items(&[
+        &conn_item,
+        &speed_item,
+        &note_item,
+        &PredefinedMenuItem::separator(),
+        &start_item,
+        &pause_item,
+        &stop_item,
+        &PredefinedMenuItem::separator(),
+        &up1_item,
+        &dn1_item,
+        &up5_item,
+        &dn5_item,
+        &PredefinedMenuItem::separator(),
+        &settings_item,
+        &quit_item,
+    ])
+    .expect("build menu");
+
+    config::write_default_if_missing();
+    let mut cfg = config::Watcher::new();
+
+    let hotkeys = GlobalHotKeyManager::new().expect("hotkey manager");
+    let mods = Modifiers::CONTROL | Modifiers::ALT | Modifiers::SUPER;
+    let mut bindings: Vec<(u32, CmdKind)> = Vec::new();
+    for (code, kind) in [
+        (Code::KeyS, CmdKind::Start),
+        (Code::KeyP, CmdKind::Pause),
+        (Code::KeyX, CmdKind::Stop),
+        (Code::ArrowUp, CmdKind::Bump(0.1)),
+        (Code::ArrowDown, CmdKind::Bump(-0.1)),
+        (Code::ArrowRight, CmdKind::Bump(0.5)),
+        (Code::ArrowLeft, CmdKind::Bump(-0.5)),
+    ] {
+        let hk = HotKey::new(Some(mods), code);
+        match hotkeys.register(hk) {
+            Ok(()) => bindings.push((hk.id(), kind)),
+            Err(e) => eprintln!("register hotkey {code:?}: {e}"),
+        }
+    }
+
+    {
+        let proxy = proxy.clone();
+        MenuEvent::set_event_handler(Some(move |e| {
+            let _ = proxy.send_event(UiEvent::Menu(e));
+        }));
+    }
+    {
+        let proxy = proxy.clone();
+        GlobalHotKeyEvent::set_event_handler(Some(move |e| {
+            let _ = proxy.send_event(UiEvent::Hotkey(e));
+        }));
+    }
+
+    let mut tray: Option<TrayIcon> = None;
+    let mut connected = false;
+    let mut snap = Snapshot::default();
+    let mut target: Option<f64> = None;
+
+    event_loop.run(move |event, _, control_flow| {
+        *control_flow = ControlFlow::Wait;
+        let _ = &hotkeys; // keep registrations alive for the app lifetime
+        let send = |kind: CmdKind| {
+            let _ = cmd_tx.send(Cmd { kind, reply: None });
+        };
+        match event {
+            // The tray icon must be created after the event loop starts.
+            Event::NewEvents(StartCause::Init) => {
+                let title = config::expand(&cfg.get().title_connecting, &snap, None);
+                tray = Some(
+                    TrayIconBuilder::new()
+                        .with_menu(Box::new(menu.clone()))
+                        .with_title(title)
+                        .with_tooltip("Treadmill")
+                        .build()
+                        .expect("tray icon"),
+                );
+            }
+            Event::UserEvent(UiEvent::Update(u)) => {
+                match u {
+                    Update::Connection { connected: c, msg } => {
+                        connected = c;
+                        conn_item.set_text(&msg);
+                        if !c {
+                            snap = Snapshot::default();
+                            let title =
+                                config::expand(&cfg.get().title_connecting, &snap, None);
+                            if let Some(t) = &tray {
+                                t.set_title(Some(&title));
+                            }
+                        }
+                    }
+                    Update::Speed(s) => snap = s,
+                    Update::Target(t) => target = t,
+                    Update::Note(msg) => note_item.set_text(&msg),
+                }
+                if connected {
+                    // The machine reports a stale speed while paused; show 0.
+                    let show = if snap.belt == Belt::Running { snap.kmh } else { 0.0 };
+                    let mph = show / ftms::KMH_PER_MPH;
+                    let mut text =
+                        format!("{}: {mph:.2} mph ({show:.2} km/h)", snap.belt.label());
+                    if let Some(t) = target {
+                        text += &format!(" → {t:.1}");
+                    }
+                    speed_item.set_text(&text);
+                    let title = config::render_title(cfg.get(), &snap, target);
+                    if let Some(t) = &tray {
+                        t.set_title(Some(&title));
+                    }
+                }
+            }
+            Event::UserEvent(UiEvent::Menu(e)) => {
+                let id = e.id();
+                if id == quit_item.id() {
+                    let _ = std::fs::remove_file(ipc::socket_path());
+                    *control_flow = ControlFlow::Exit;
+                } else if id == start_item.id() {
+                    send(CmdKind::Start);
+                } else if id == pause_item.id() {
+                    send(CmdKind::Pause);
+                } else if id == stop_item.id() {
+                    send(CmdKind::Stop);
+                } else if id == up1_item.id() {
+                    send(CmdKind::Bump(0.1));
+                } else if id == dn1_item.id() {
+                    send(CmdKind::Bump(-0.1));
+                } else if id == up5_item.id() {
+                    send(CmdKind::Bump(0.5));
+                } else if id == dn5_item.id() {
+                    send(CmdKind::Bump(-0.5));
+                } else if id == settings_item.id() {
+                    config::write_default_if_missing();
+                    let _ = std::process::Command::new("open")
+                        .arg("-t")
+                        .arg(config::path())
+                        .spawn();
+                }
+            }
+            Event::UserEvent(UiEvent::Hotkey(e)) if e.state == HotKeyState::Pressed => {
+                if let Some((_, kind)) = bindings.iter().find(|(id, _)| *id == e.id) {
+                    send(kind.clone());
+                }
+            }
+            _ => {}
+        }
+    })
+}
