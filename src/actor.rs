@@ -17,6 +17,13 @@ const SEND_DEBOUNCE: Duration = Duration::from_millis(300);
 // "running", so belt state is inferred from the elapsed-time counter: it
 // ticks once per second while running and freezes when paused or stopped.
 const CLOCK_FROZEN_AFTER: Duration = Duration::from_millis(2500);
+// The advertisement watch arms once the treadmill has been silent this long
+// (it advertises ~2×/s while on and free), so a machine that is still awake
+// right after the idle disconnect does not trigger an immediate reconnect.
+const WATCH_ABSENT_AFTER: Duration = Duration::from_secs(30);
+
+const DISABLED_HINT: &str = "connection disabled — 'treadmill start' (⌃⌥⌘S) reconnects \
+                             and starts the belt; 'treadmill connect on' just reconnects";
 // A pending target is dropped once the belt speed stops moving without
 // reaching it. The belt changes speed on roughly every report while ramping,
 // so a few seconds of no movement means the machine settled somewhere else —
@@ -59,6 +66,10 @@ pub enum CmdKind {
     /// holds no BLE connection and does not scan, so the treadmill is free
     /// for the phone app.
     SetEnabled(bool),
+    /// Idle disconnect: like SetEnabled(false), but keep a passive
+    /// advertisement watch running and reconnect when the treadmill goes
+    /// away and comes back (it sleeps, then someone powers it up again).
+    IdleDisable,
 }
 
 pub struct Cmd {
@@ -113,12 +124,25 @@ enum ServeEnd {
     ChannelClosed,
     Disconnected,
     Disabled,
+    /// Disabled by the idle timeout: watch for the treadmill to reappear.
+    Idle,
+}
+
+enum WatchEnd {
+    ChannelClosed,
+    /// Re-enable, optionally carrying a command to run once connected.
+    Enable(Option<Cmd>),
+    Disable,
 }
 
 /// Connect, serve commands, reconnect on disconnect. Returns when the
 /// command channel closes (app shutdown).
 pub async fn run(mut rx: mpsc::UnboundedReceiver<Cmd>, on_update: OnUpdate) {
     let mut enabled = true;
+    let mut watching = false;
+    // Commands accepted while disabled that should run once connected:
+    // a Start while disconnected means "reconnect, then start the belt".
+    let mut carry: Vec<Cmd> = Vec::new();
     'outer: loop {
         if !enabled {
             on_update(Update::Connection {
@@ -126,17 +150,37 @@ pub async fn run(mut rx: mpsc::UnboundedReceiver<Cmd>, on_update: OnUpdate) {
                 msg: "Connection disabled".into(),
             });
             on_update(Update::Enabled(false));
+            if watching {
+                watching = false;
+                match watch(&mut rx, &on_update).await {
+                    WatchEnd::ChannelClosed => return,
+                    WatchEnd::Enable(cmd) => {
+                        carry.extend(cmd);
+                        enabled = true;
+                        on_update(Update::Enabled(true));
+                        continue 'outer;
+                    }
+                    WatchEnd::Disable => {} // fall into the plain disabled wait
+                }
+            }
             loop {
-                let Some(Cmd { kind, reply }) = rx.recv().await else { return };
+                let Some(cmd) = rx.recv().await else { return };
+                if matches!(cmd.kind, CmdKind::Start) {
+                    carry.push(cmd);
+                    enabled = true;
+                    on_update(Update::Enabled(true));
+                    on_update(Update::Note("reconnecting to start…".into()));
+                    continue 'outer;
+                }
+                let Cmd { kind, reply } = cmd;
                 let text = match kind {
                     CmdKind::SetEnabled(v) => {
                         enabled = v;
                         if v { "connecting…" } else { "already disabled" }.to_string()
                     }
+                    CmdKind::IdleDisable => "already disabled".to_string(),
                     CmdKind::Status => "connection disabled".to_string(),
-                    _ => "connection disabled — enable it in the menubar \
-                          or run 'treadmill connect on'"
-                        .to_string(),
+                    _ => DISABLED_HINT.to_string(),
                 };
                 if let Some(r) = reply {
                     let _ = r.send(text);
@@ -158,8 +202,9 @@ pub async fn run(mut rx: mpsc::UnboundedReceiver<Cmd>, on_update: OnUpdate) {
             move |d: ftms::Data| on_data(&shared, &ou, d)
         };
         // Read commands while the scan runs, so a disable applies at once.
-        // Other commands queue up and run when the connection lands.
-        let mut queued: Vec<Cmd> = Vec::new();
+        // Other commands queue up and run when the connection lands,
+        // behind any command carried over from the disabled state.
+        let mut queued: Vec<Cmd> = std::mem::take(&mut carry);
         let outcome = {
             let connect = Session::connect(Duration::from_secs(20), data_cb);
             tokio::pin!(connect);
@@ -178,6 +223,14 @@ pub async fn run(mut rx: mpsc::UnboundedReceiver<Cmd>, on_update: OnUpdate) {
                                 enabled = false;
                                 break None; // drops the connect future, ending the scan
                             }
+                        }
+                        Some(Cmd { kind: CmdKind::IdleDisable, reply }) => {
+                            if let Some(r) = reply {
+                                let _ = r.send("disabled".to_string());
+                            }
+                            enabled = false;
+                            watching = true;
+                            break None;
                         }
                         Some(c) => queued.push(c),
                     }
@@ -207,6 +260,11 @@ pub async fn run(mut rx: mpsc::UnboundedReceiver<Cmd>, on_update: OnUpdate) {
                         session.disconnect().await;
                         enabled = false;
                     }
+                    ServeEnd::Idle => {
+                        session.disconnect().await;
+                        enabled = false;
+                        watching = true;
+                    }
                     ServeEnd::Disconnected => on_update(Update::Connection {
                         connected: false,
                         msg: "Disconnected — reconnecting…".into(),
@@ -232,11 +290,22 @@ pub async fn run(mut rx: mpsc::UnboundedReceiver<Cmd>, on_update: OnUpdate) {
                         cmd = rx.recv() => match cmd {
                             None => return,
                             Some(c) => {
-                                let text = if let CmdKind::SetEnabled(v) = c.kind {
-                                    enabled = v;
-                                    if v { "already enabled" } else { "disabled" }.to_string()
-                                } else {
-                                    format!("not connected: {e}")
+                                if matches!(c.kind, CmdKind::Start) {
+                                    // Retry the connection now; run start on it.
+                                    carry.push(c);
+                                    break;
+                                }
+                                let text = match c.kind {
+                                    CmdKind::SetEnabled(v) => {
+                                        enabled = v;
+                                        if v { "already enabled" } else { "disabled" }.to_string()
+                                    }
+                                    CmdKind::IdleDisable => {
+                                        enabled = false;
+                                        watching = true;
+                                        "disabled".to_string()
+                                    }
+                                    _ => format!("not connected: {e}"),
                                 };
                                 if let Some(r) = c.reply {
                                     let _ = r.send(text);
@@ -351,27 +420,121 @@ async fn serve(
             },
         };
         let Cmd { kind, reply } = cmd;
-        if let CmdKind::SetEnabled(v) = kind {
-            if let Some(r) = reply {
-                let _ = r.send(
-                    if v { "already connected" } else { "disconnecting" }.to_string(),
-                );
+        match kind {
+            CmdKind::SetEnabled(v) => {
+                if let Some(r) = reply {
+                    let _ = r.send(
+                        if v { "already connected" } else { "disconnecting" }.to_string(),
+                    );
+                }
+                if !v {
+                    if let Some(p) = pending.take() {
+                        p.abort();
+                    }
+                    set_target(shared, on_update, None);
+                    return ServeEnd::Disabled;
+                }
             }
-            if !v {
+            CmdKind::IdleDisable => {
+                if let Some(r) = reply {
+                    let _ = r.send("disconnecting until the treadmill returns".to_string());
+                }
                 if let Some(p) = pending.take() {
                     p.abort();
                 }
                 set_target(shared, on_update, None);
-                return ServeEnd::Disabled;
+                return ServeEnd::Idle;
             }
-            continue;
-        }
-        let text = handle(&session, shared, on_update, &mut pending, kind).await;
-        on_update(Update::Note(text.clone()));
-        if let Some(r) = reply {
-            let _ = r.send(text);
+            kind => {
+                let text = handle(&session, shared, on_update, &mut pending, kind).await;
+                on_update(Update::Note(text.clone()));
+                if let Some(r) = reply {
+                    let _ = r.send(text);
+                }
+            }
         }
     }
+}
+
+/// Passively watch advertisements while disabled. The treadmill advertises
+/// continuously while awake and free, so arm only after it has been silent
+/// for a while — otherwise a machine still awake right after the idle
+/// disconnect would reconnect immediately.
+async fn watch(rx: &mut mpsc::UnboundedReceiver<Cmd>, on_update: &OnUpdate) -> WatchEnd {
+    let mut w = match crate::ble::Watch::start().await {
+        Ok(w) => w,
+        Err(e) => {
+            on_update(Update::Note(format!("advertisement watch failed: {e}")));
+            return WatchEnd::Disable;
+        }
+    };
+    on_update(Update::Connection {
+        connected: false,
+        msg: "Disabled — reconnecting when the treadmill sleeps and returns".into(),
+    });
+    let started = Instant::now();
+    let mut last_seen: Option<Instant> = None;
+    let mut armed = false;
+    let mut tick = tokio::time::interval(Duration::from_secs(5));
+    let end = loop {
+        tokio::select! {
+            cmd = rx.recv() => {
+                let Some(cmd) = cmd else { break WatchEnd::ChannelClosed };
+                if matches!(cmd.kind, CmdKind::Start) {
+                    on_update(Update::Note("reconnecting to start…".into()));
+                    break WatchEnd::Enable(Some(cmd));
+                }
+                let Cmd { kind, reply } = cmd;
+                let (text, end) = match kind {
+                    CmdKind::SetEnabled(true) => {
+                        ("connecting…".to_string(), Some(WatchEnd::Enable(None)))
+                    }
+                    CmdKind::SetEnabled(false) => ("disabled".to_string(), Some(WatchEnd::Disable)),
+                    CmdKind::IdleDisable => ("already disabled".to_string(), None),
+                    CmdKind::Status => (
+                        if armed {
+                            "connection disabled — reconnecting when the treadmill returns"
+                        } else {
+                            "connection disabled — reconnecting when the treadmill \
+                             sleeps and returns"
+                        }
+                        .to_string(),
+                        None,
+                    ),
+                    _ => (DISABLED_HINT.to_string(), None),
+                };
+                if let Some(r) = reply {
+                    let _ = r.send(text);
+                }
+                if let Some(end) = end {
+                    break end;
+                }
+            }
+            seen = w.next_sighting() => {
+                if seen.is_none() {
+                    on_update(Update::Note("advertisement watch ended".into()));
+                    break WatchEnd::Disable;
+                }
+                last_seen = Some(Instant::now());
+                if armed {
+                    on_update(Update::Note("treadmill is back — reconnecting".into()));
+                    break WatchEnd::Enable(None);
+                }
+            }
+            _ = tick.tick() => {
+                let anchor = last_seen.unwrap_or(started);
+                if !armed && anchor.elapsed() >= WATCH_ABSENT_AFTER {
+                    armed = true;
+                    on_update(Update::Connection {
+                        connected: false,
+                        msg: "Disabled — treadmill away; reconnecting when it returns".into(),
+                    });
+                }
+            }
+        }
+    };
+    w.stop().await;
+    end
 }
 
 /// Record a new pending target. The stall clock restarts with it, so a belt
@@ -487,7 +650,7 @@ async fn handle(
             Err(e) => format!("info error: {e}"),
         },
         // Intercepted by serve() and the disabled/retry loops in run().
-        CmdKind::SetEnabled(_) => unreachable!("handled before dispatch"),
+        CmdKind::SetEnabled(_) | CmdKind::IdleDisable => unreachable!("handled before dispatch"),
     }
 }
 

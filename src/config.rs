@@ -22,6 +22,9 @@ pub struct Config {
     pub idle_disconnect_mins: f64,
     /// Speed presets shown as a menu section, in mph.
     pub speeds: Vec<f64>,
+    /// After an idle disconnect, watch advertisements and reconnect when
+    /// the treadmill goes away and comes back.
+    pub auto_reconnect: bool,
 }
 
 impl Default for Config {
@@ -34,6 +37,7 @@ impl Default for Config {
             title_disabled: "🏃 💤".into(),
             idle_disconnect_mins: 5.0,
             speeds: Vec::new(),
+            auto_reconnect: true,
         }
     }
 }
@@ -62,6 +66,11 @@ idle_disconnect_mins = 5
 # Speed presets shown as a menu section, in mph.
 # Example: speeds = [2.0, 2.8, 3.5]
 speeds = []
+
+# After an idle disconnect, keep a passive watch on advertisements and
+# reconnect when the treadmill goes away and comes back (it sleeps, then
+# someone powers it up again). Manual 'connect off' always stays off.
+auto_reconnect = true
 "#;
 
 pub fn path() -> PathBuf {
@@ -199,6 +208,7 @@ mod tests {
         assert_eq!(c.title_disabled, d.title_disabled);
         assert_eq!(c.idle_disconnect_mins, d.idle_disconnect_mins);
         assert_eq!(c.speeds, d.speeds);
+        assert_eq!(c.auto_reconnect, d.auto_reconnect);
     }
 
     #[test]

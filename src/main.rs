@@ -46,9 +46,11 @@ enum Command {
     /// Adjust target speed by a delta in mph (e.g. 0.1 or -0.5)
     #[command(allow_negative_numbers = true)]
     Bump { delta: f64 },
-    /// Enable or disable the menubar app's treadmill connection
+    /// Enable or disable the menubar app's treadmill connection.
+    /// 'watch' disconnects now and reconnects when the treadmill goes
+    /// away and comes back.
     Connect {
-        #[arg(value_parser = ["on", "off"])]
+        #[arg(value_parser = ["on", "off", "watch"])]
         state: String,
     },
     /// Show belt state and speed

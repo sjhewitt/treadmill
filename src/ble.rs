@@ -2,12 +2,14 @@
 
 use std::time::Duration;
 
+use std::pin::Pin;
+
 use anyhow::{bail, Context, Result};
 use btleplug::api::{
-    Central, Characteristic, Manager as _, Peripheral as _, ScanFilter, WriteType,
+    Central, CentralEvent, Characteristic, Manager as _, Peripheral as _, ScanFilter, WriteType,
 };
-use btleplug::platform::{Manager, Peripheral};
-use futures::StreamExt;
+use btleplug::platform::{Adapter, Manager, Peripheral, PeripheralId};
+use futures::{Stream, StreamExt};
 use tokio::sync::{mpsc, oneshot, Mutex};
 
 use crate::ftms;
@@ -138,6 +140,70 @@ impl Session {
             }
         }
         Ok(out.trim_end().to_string())
+    }
+}
+
+/// Passive advertisement watch. The treadmill advertises continuously while
+/// it is powered on and no central holds it, and its advertisement payload is
+/// static, so the only signal here is presence — but that is enough to notice
+/// it waking up. No connection is made, so the machine stays free.
+pub struct Watch {
+    adapter: Adapter,
+    events: Pin<Box<dyn Stream<Item = CentralEvent> + Send>>,
+    our_id: Option<PeripheralId>,
+}
+
+impl Watch {
+    pub async fn start() -> Result<Self> {
+        let manager = Manager::new().await?;
+        let adapter = manager
+            .adapters()
+            .await?
+            .into_iter()
+            .next()
+            .context("no Bluetooth adapter")?;
+        let events = adapter.events().await?;
+        adapter.start_scan(ScanFilter::default()).await?;
+        Ok(Watch {
+            adapter,
+            events,
+            our_id: None,
+        })
+    }
+
+    /// Wait for the next advertisement from the treadmill.
+    /// None means the event stream ended.
+    pub async fn next_sighting(&mut self) -> Option<()> {
+        loop {
+            let ev = self.events.next().await?;
+            let id = match ev {
+                CentralEvent::DeviceDiscovered(id)
+                | CentralEvent::DeviceUpdated(id)
+                | CentralEvent::ManufacturerDataAdvertisement { id, .. }
+                | CentralEvent::ServiceDataAdvertisement { id, .. }
+                | CentralEvent::ServicesAdvertisement { id, .. } => id,
+                _ => continue,
+            };
+            if let Some(ours) = &self.our_id {
+                if *ours == id {
+                    return Some(());
+                }
+                continue;
+            }
+            let Ok(p) = self.adapter.peripheral(&id).await else {
+                continue;
+            };
+            if let Ok(Some(props)) = p.properties().await {
+                if props.local_name.as_deref() == Some(ftms::NAME) {
+                    self.our_id = Some(id);
+                    return Some(());
+                }
+            }
+        }
+    }
+
+    pub async fn stop(&mut self) {
+        let _ = self.adapter.stop_scan().await;
     }
 }
 

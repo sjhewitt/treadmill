@@ -240,7 +240,10 @@ pub fn run() -> ! {
                     }
                     Update::Speed(s) => {
                         snap = s;
-                        let mins = cfg.get().idle_disconnect_mins;
+                        let (mins, auto) = {
+                            let c = cfg.get();
+                            (c.idle_disconnect_mins, c.auto_reconnect)
+                        };
                         if mins > 0.0 && snap.belt == Belt::Stopped {
                             let since = *stopped_since.get_or_insert_with(Instant::now);
                             if since.elapsed() >= Duration::from_secs_f64(mins * 60.0) {
@@ -248,7 +251,11 @@ pub fn run() -> ! {
                                 note_item.set_text(format!(
                                     "idle for {mins} min — disconnected"
                                 ));
-                                send(CmdKind::SetEnabled(false));
+                                send(if auto {
+                                    CmdKind::IdleDisable
+                                } else {
+                                    CmdKind::SetEnabled(false)
+                                });
                             }
                         } else {
                             stopped_since = None;

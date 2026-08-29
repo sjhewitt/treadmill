@@ -38,6 +38,16 @@ Re-check the item (or run `treadmill connect on`) to reconnect.
 
 The app also disconnects on its own when the belt has been stopped for `idle_disconnect_mins` (default 5; set 0 to keep the connection open forever).
 
+### Auto-reconnect
+
+With `auto_reconnect = true` (the default), an idle disconnect keeps a passive advertisement watch running.
+The treadmill advertises continuously while it is awake and free, and its advertisement payload is static, so presence is the only readable signal: once the machine has been silent for 30 seconds (it slept, or the phone app took it), the watcher arms, and the app reconnects the next time an advertisement appears.
+No connection is held while watching, so the treadmill stays free.
+A manual `connect off` always stays off; `treadmill connect watch` disconnects now and reconnects the same way.
+
+While disconnected — for any reason — a start command (⌃⌥⌘S or `treadmill start`) reconnects and then starts the belt.
+This machine never stops advertising (its power button is a soft standby), so one keypress is the practical way to resume.
+
 ### Menubar display
 
 The tray title is a template in `~/.treadmill.toml`.
@@ -52,6 +62,7 @@ title_connecting = "🏃 …"
 title_disabled = "🏃 💤"
 idle_disconnect_mins = 5              # auto-disconnect after 5 min stopped; 0 = never
 speeds = [2.0, 2.8, 3.5]              # speed presets shown as a menu section, in mph
+auto_reconnect = true                 # reconnect when the treadmill sleeps and returns
 ```
 
 `speeds` adds a menu section with one item per preset; click one to set that speed.
@@ -70,6 +81,7 @@ treadmill speed 2.8      # mph, as shown on the console
 treadmill bump -0.5      # adjust target by a delta
 treadmill connect off    # menubar app: disconnect and stop scanning
 treadmill connect on     # menubar app: reconnect
+treadmill connect watch  # menubar app: disconnect, reconnect when the treadmill returns
 treadmill status
 treadmill info
 ```
