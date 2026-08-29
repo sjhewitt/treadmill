@@ -3,6 +3,7 @@ name = "treadmill"
 version = "0.1.0"
 edition = "2021"
 description = "Control a FitShow/FTMS treadmill (FS-846344) from the macOS menubar or the terminal."
+license = "MIT"
 
 [dependencies]
 anyhow = "1"
