@@ -8,7 +8,10 @@ mod actor;
 #[cfg(target_os = "macos")]
 mod app;
 mod ble;
-#[cfg(target_os = "macos")]
+mod calories;
+// The stats recorder reads the calorie settings on every platform; the
+// display settings are only used by the macOS menubar app.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod config;
 mod ftms;
 mod ipc;
@@ -125,10 +128,11 @@ fn print_stats(days: u32) -> Result<()> {
             0.0
         };
         println!(
-            "  {}  {:>8}  {:>5.2} mi  avg {:.1} mph  max {:.1} mph  {} session{}",
+            "  {}  {:>8}  {:>5.2} mi  {:>5.0} kcal  avg {:.1} mph  max {:.1} mph  {} session{}",
             d.day,
             fmt_hms(d.seconds),
             mi,
+            d.kcal,
             avg_mph,
             d.max_kmh / ftms::KMH_PER_MPH,
             d.sessions,
@@ -140,10 +144,11 @@ fn print_stats(days: u32) -> Result<()> {
         println!("Today by hour:");
         for h in &hours {
             println!(
-                "  {}  {:>8}  {:>5.2} mi",
+                "  {}  {:>8}  {:>5.2} mi  {:>5.0} kcal",
                 h.hour,
                 fmt_hms(h.seconds),
-                h.meters as f64 / 1609.344
+                h.meters as f64 / 1609.344,
+                h.kcal
             );
         }
     }

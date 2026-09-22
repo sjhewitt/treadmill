@@ -27,8 +27,8 @@ pub fn html() -> Result<String> {
             data.push(',');
         }
         data += &format!(
-            "[\"{}\",{},{},{:.2}]",
-            h.t, h.seconds, h.meters, h.max_kmh
+            "[\"{}\",{},{},{:.2},{:.1}]",
+            h.t, h.seconds, h.meters, h.max_kmh, h.kcal
         );
     }
     data += "];const SESSIONS=[";
@@ -36,10 +36,9 @@ pub fn html() -> Result<String> {
         if i > 0 {
             data.push(',');
         }
-        let kcal = s.kcal.map_or("null".to_string(), |k| k.to_string());
         data += &format!(
-            "[{},{},{},{:.2},{}]",
-            s.started_at, s.seconds, s.meters, s.max_kmh, kcal
+            "[{},{},{},{:.2},{:.1},{:.2}]",
+            s.started_at, s.seconds, s.meters, s.max_kmh, s.kcal, s.vest_kg
         );
     }
     data += &format!("];const GENERATED=\"{generated}\";");

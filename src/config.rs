@@ -1,5 +1,8 @@
-//! Menubar display configuration, read from ~/.treadmill.toml.
+//! Configuration, read from ~/.treadmill.toml.
 //! The file is re-read when its mtime changes, so edits apply live.
+//!
+//! State that the menu changes (the vest toggle) lives apart, in
+//! ~/.treadmill.state, so the app never rewrites the user's file.
 
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -7,6 +10,7 @@ use std::time::SystemTime;
 use serde::Deserialize;
 
 use crate::actor::{Belt, Snapshot};
+use crate::calories::{Load, KG_PER_LB};
 use crate::ftms;
 
 #[derive(Clone, Debug, Deserialize)]
@@ -25,6 +29,27 @@ pub struct Config {
     /// After an idle disconnect, watch advertisements and reconnect when
     /// the treadmill goes away and comes back.
     pub auto_reconnect: bool,
+    /// Body weight in lb, for the calorie estimate.
+    pub weight_lb: f64,
+    /// Weighted vest in lb, added to the body weight while the vest menu
+    /// item is checked. 0 disables the menu item.
+    pub vest_lb: f64,
+    /// Belt incline in percent, for the calorie estimate. The machine
+    /// misreports its incline over BLE, so it is set by hand.
+    pub incline_pct: f64,
+}
+
+impl Config {
+    /// The load for the calorie estimate. Negative or non-finite values
+    /// count as 0; the equations are not valid for a downhill grade.
+    pub fn load(&self, vest_on: bool) -> Load {
+        let pos = |x: f64| if x.is_finite() { x.max(0.0) } else { 0.0 };
+        Load {
+            body_kg: pos(self.weight_lb) * KG_PER_LB,
+            vest_kg: if vest_on { pos(self.vest_lb) * KG_PER_LB } else { 0.0 },
+            grade: pos(self.incline_pct) / 100.0,
+        }
+    }
 }
 
 impl Default for Config {
@@ -38,11 +63,14 @@ impl Default for Config {
             idle_disconnect_mins: 5.0,
             speeds: Vec::new(),
             auto_reconnect: true,
+            weight_lb: 180.0,
+            vest_lb: 0.0,
+            incline_pct: 10.0,
         }
     }
 }
 
-pub const DEFAULT_FILE: &str = r#"# Treadmill menubar display.
+pub const DEFAULT_FILE: &str = r#"# Treadmill menubar app settings.
 # The app re-reads this file when it changes; edits apply within a second.
 #
 # Placeholders:
@@ -71,6 +99,16 @@ speeds = []
 # reconnect when the treadmill goes away and comes back (it sleeps, then
 # someone powers it up again). Manual 'connect off' always stays off.
 auto_reconnect = true
+
+# Calorie estimate (ACSM walking/running equations), used by the stats.
+# Body weight in lb.
+weight_lb = 180
+# Weighted vest in lb. The "Weighted Vest" menu item adds it to the body
+# weight while checked. 0 disables the menu item.
+vest_lb = 0
+# Belt incline in percent. The machine misreports its incline over BLE,
+# so set it by hand (10% is about 6 degrees).
+incline_pct = 10
 "#;
 
 pub fn path() -> PathBuf {
@@ -86,6 +124,38 @@ pub fn write_default_if_missing() {
         if let Err(e) = std::fs::write(&p, DEFAULT_FILE) {
             eprintln!("write {}: {e}", p.display());
         }
+    }
+}
+
+fn state_path() -> PathBuf {
+    path().with_extension("state")
+}
+
+#[derive(Default, Deserialize, serde::Serialize)]
+#[serde(default)]
+struct State {
+    vest: bool,
+}
+
+fn read_state() -> State {
+    std::fs::read_to_string(state_path())
+        .ok()
+        .and_then(|t| toml::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+/// Whether the weighted vest menu item is checked.
+pub fn vest_on() -> bool {
+    read_state().vest
+}
+
+pub fn set_vest_on(on: bool) {
+    let mut st = read_state();
+    st.vest = on;
+    let p = state_path();
+    let text = toml::to_string(&st).unwrap_or_default();
+    if let Err(e) = std::fs::write(&p, text) {
+        eprintln!("write {}: {e}", p.display());
     }
 }
 
@@ -209,6 +279,19 @@ mod tests {
         assert_eq!(c.idle_disconnect_mins, d.idle_disconnect_mins);
         assert_eq!(c.speeds, d.speeds);
         assert_eq!(c.auto_reconnect, d.auto_reconnect);
+        assert_eq!(c.weight_lb, d.weight_lb);
+        assert_eq!(c.vest_lb, d.vest_lb);
+        assert_eq!(c.incline_pct, d.incline_pct);
+    }
+
+    #[test]
+    fn load_adds_vest_only_when_on() {
+        let c: Config = toml::from_str("weight_lb = 100\nvest_lb = 20\nincline_pct = 5").unwrap();
+        let off = c.load(false);
+        assert!((off.body_kg - 45.359237).abs() < 1e-9);
+        assert_eq!(off.vest_kg, 0.0);
+        assert_eq!(off.grade, 0.05);
+        assert!((c.load(true).vest_kg - 9.0718474).abs() < 1e-9);
     }
 
     #[test]

@@ -81,6 +81,22 @@ impl StatsWindow {
     }
 }
 
+/// Keep the vest item's label in step with the configured weight. With no
+/// weight set, the item is disabled and says which setting to add.
+fn sync_vest_item(item: &CheckMenuItem, vest_lb: f64, built: &mut Option<f64>) {
+    if *built == Some(vest_lb) {
+        return;
+    }
+    let usable = vest_lb.is_finite() && vest_lb > 0.0;
+    item.set_text(if usable {
+        format!("Weighted Vest ({vest_lb} lb)")
+    } else {
+        "Weighted Vest (set vest_lb)".to_string()
+    });
+    item.set_enabled(usable);
+    *built = Some(vest_lb);
+}
+
 /// Rebuild the preset-speed section (its own separator plus one item per
 /// speed, inserted after `anchor_id`) when the configured list changes.
 /// Presets stay enabled while disconnected: clicking one then reconnects,
@@ -169,6 +185,9 @@ pub fn run() -> ! {
     let up5_item = MenuItem::new("Faster +0.5\t⌃⌥⌘→", false, None);
     let dn5_item = MenuItem::new("Slower −0.5\t⌃⌥⌘←", false, None);
     let connect_item = CheckMenuItem::new("Connect to Treadmill", true, true, None);
+    // The recorder reads the vest state from disk on every snapshot, so the
+    // toggle only has to write it.
+    let vest_item = CheckMenuItem::new("Weighted Vest", false, config::vest_on(), None);
     let stats_item = MenuItem::new("Stats…", true, None);
     let settings_item = MenuItem::new("Menubar Display…", true, None);
     let quit_item = MenuItem::new("Quit Treadmill", true, None);
@@ -187,6 +206,7 @@ pub fn run() -> ! {
         &dn5_item,
         &PredefinedMenuItem::separator(),
         &connect_item,
+        &vest_item,
         &stats_item,
         &settings_item,
         &quit_item,
@@ -238,6 +258,7 @@ pub fn run() -> ! {
     let mut speed_presets: Vec<MenuItem> = Vec::new();
     let mut speed_sep: Option<PredefinedMenuItem> = None;
     let mut built_speeds: Vec<f64> = Vec::new();
+    let mut built_vest: Option<f64> = None;
     let mut stats_win: Option<StatsWindow> = None;
     let mut quitting = false;
 
@@ -259,6 +280,7 @@ pub fn run() -> ! {
             &mut speed_sep,
             &mut built_speeds,
         );
+        sync_vest_item(&vest_item, cfg.get().vest_lb, &mut built_vest);
         let send = |kind: CmdKind| {
             let _ = cmd_tx.send(Cmd { kind, reply: None });
         };
@@ -380,6 +402,8 @@ pub fn run() -> ! {
                 } else if id == connect_item.id() {
                     // The check item toggles itself on click; mirror its state.
                     send(CmdKind::SetEnabled(connect_item.is_checked()));
+                } else if id == vest_item.id() {
+                    config::set_vest_on(vest_item.is_checked());
                 } else if id == stats_item.id() {
                     StatsWindow::open(&mut stats_win, elwt);
                 } else if id == settings_item.id() {

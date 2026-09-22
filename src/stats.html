@@ -147,6 +147,7 @@
 
 const MPH_PER_KMH = 1 / 1.60934;
 const M_PER_MI = 1609.344;
+const LB_PER_KG = 1 / 0.45359237;
 const MONTHS = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
 const WDAYS = ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"];
 const PERIODS = [
@@ -158,13 +159,13 @@ const pad = n => String(n).padStart(2, "0");
 const dkey = d => d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate());
 const fromKey = k => new Date(+k.slice(0, 4), +k.slice(5, 7) - 1, +k.slice(8, 10));
 
-// hourMap: "YYYY-MM-DDTHH" -> {s, m}; dayMap: "YYYY-MM-DD" -> {s, m}
+// hourMap: "YYYY-MM-DDTHH" -> {s, m, k}; dayMap: "YYYY-MM-DD" -> {s, m, k}
 const hourMap = new Map(), dayMap = new Map();
-for (const [t, s, m] of HOURS) {
-  hourMap.set(t, { s, m });
+for (const [t, s, m, , k] of HOURS) {
+  hourMap.set(t, { s, m, k });
   const dk = t.slice(0, 10);
-  const d = dayMap.get(dk) || { s: 0, m: 0 };
-  d.s += s; d.m += m;
+  const d = dayMap.get(dk) || { s: 0, m: 0, k: 0 };
+  d.s += s; d.m += m; d.k += k;
   dayMap.set(dk, d);
 }
 const firstDay = HOURS.length ? HOURS[0][0].slice(0, 10) : null;
@@ -194,6 +195,10 @@ function fmtDur(s) {
   return s + "s";
 }
 const fmtMi = m => (m / M_PER_MI).toFixed(2);
+const fmtKcal = k => Math.round(k) + " kcal";
+const tipText = (when, b) =>
+  b ? when + " · " + fmtDur(b.s) + " · " + fmtMi(b.m) + " mi · " + fmtKcal(b.k)
+    : when + " · no activity";
 const hourName = h => (h % 12 || 12) + (h < 12 ? "am" : "pm");
 function fmtDay(d, withYear) {
   let t = WDAYS[(d.getDay() + 6) % 7] + " " + MONTHS[d.getMonth()] + " " + d.getDate();
@@ -223,20 +228,18 @@ function cell(lv, tipText) {
 
 function renderTiles(start) {
   const startKey = dkey(start) + "T00";
-  let s = 0, m = 0, maxKmh = 0;
+  let s = 0, m = 0, maxKmh = 0, kcal = 0;
   const days = new Set();
-  for (const [t, hs, hm, hx] of HOURS) {
+  for (const [t, hs, hm, hx, hk] of HOURS) {
     if (t < startKey) continue;
-    s += hs; m += hm;
+    s += hs; m += hm; kcal += hk;
     if (hx > maxKmh) maxKmh = hx;
     days.add(t.slice(0, 10));
   }
   const startMs = start.getTime();
-  let nSessions = 0, kcal = 0, anyKcal = false;
-  for (const [st, , , , k] of SESSIONS) {
-    if (st * 1000 < startMs) continue;
-    nSessions++;
-    if (k != null) { kcal += k; anyKcal = true; }
+  let nSessions = 0;
+  for (const [st] of SESSIONS) {
+    if (st * 1000 >= startMs) nSessions++;
   }
   const tiles = [
     ["Time", fmtDur(s), ""],
@@ -244,7 +247,7 @@ function renderTiles(start) {
     ["Avg speed", s ? (m / s * 3.6 * MPH_PER_KMH).toFixed(1) : "—", s ? "mph" : ""],
     ["Max speed", maxKmh ? (maxKmh * MPH_PER_KMH).toFixed(1) : "—", maxKmh ? "mph" : ""],
     ["Sessions", String(nSessions), ""],
-    ["Calories", anyKcal ? String(kcal) : "—", anyKcal ? "kcal" : ""],
+    ["Calories", s ? String(Math.round(kcal)) : "—", s ? "kcal" : ""],
   ];
   if (period !== "today") tiles.push(["Active days", String(days.size), ""]);
   const box = document.getElementById("tiles");
@@ -301,8 +304,7 @@ function renderHourGrid(heat, start) {
     for (let h = 0; h < 24; h++) {
       const b = hourMap.get(dk + "T" + pad(h));
       const when = fmtDay(d) + ", " + hourName(h) + "–" + hourName((h + 1) % 24);
-      heat.append(cell(hourLv(b ? b.s : 0),
-        b ? when + " · " + fmtDur(b.s) + " · " + fmtMi(b.m) + " mi" : when + " · no activity"));
+      heat.append(cell(hourLv(b ? b.s : 0), tipText(when, b)));
     }
   }
 }
@@ -341,8 +343,7 @@ function renderDayGrid(heat, start) {
       }
       const b = dayMap.get(dkey(d));
       const when = fmtDay(d, period === "all");
-      heat.append(cell(dayLv(b ? b.s : 0),
-        b ? when + " · " + fmtDur(b.s) + " · " + fmtMi(b.m) + " mi" : when + " · no activity"));
+      heat.append(cell(dayLv(b ? b.s : 0), tipText(when, b)));
     }
   }
 }
@@ -362,7 +363,7 @@ function renderSessions(start) {
   const thead = el("thead");
   const hr = el("tr");
   for (const [name, num] of [["Date", 0], ["Start", 0], ["Duration", 1],
-                             ["Distance", 1], ["Avg", 1], ["Max", 1], ["Calories", 1]]) {
+                             ["Distance", 1], ["Avg", 1], ["Max", 1], ["Calories", 1], ["Vest", 1]]) {
     hr.append(el("th", num ? "num" : "", name));
   }
   thead.append(hr);
@@ -370,7 +371,7 @@ function renderSessions(start) {
   const tbody = el("tbody");
   const shown = rows.slice(0, 20);
   const thisYear = new Date().getFullYear();
-  for (const [st, s, m, x, k] of shown) {
+  for (const [st, s, m, x, k, v] of shown) {
     const d = new Date(st * 1000);
     const tr = el("tr");
     tr.append(el("td", "", fmtDay(d, d.getFullYear() !== thisYear)));
@@ -379,7 +380,8 @@ function renderSessions(start) {
     tr.append(el("td", "num", fmtMi(m) + " mi"));
     tr.append(el("td", "num", s ? (m / s * 3.6 * MPH_PER_KMH).toFixed(1) + " mph" : "—"));
     tr.append(el("td", "num", (x * MPH_PER_KMH).toFixed(1) + " mph"));
-    tr.append(el("td", "num", k != null ? String(k) : "—"));
+    tr.append(el("td", "num", fmtKcal(k)));
+    tr.append(el("td", "num", v ? Math.round(v * LB_PER_KG) + " lb" : "—"));
     tbody.append(tr);
   }
   table.append(tbody);

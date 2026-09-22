@@ -63,6 +63,9 @@ title_disabled = "🏃 💤"
 idle_disconnect_mins = 5              # auto-disconnect after 5 min stopped; 0 = never
 speeds = [2.0, 2.8, 3.5]              # speed presets shown as a menu section, in mph
 auto_reconnect = true                 # reconnect when the treadmill sleeps and returns
+weight_lb = 180                       # body weight, for the calorie estimate
+vest_lb = 20                          # weighted vest; 0 disables the menu item
+incline_pct = 10                      # belt incline, for the calorie estimate
 ```
 
 `speeds` adds a menu section with one item per preset; click one to set that speed.
@@ -71,6 +74,18 @@ Leave the list empty (the default) for no section.
 
 Placeholders: `{speed}` mph, `{kmh}` km/h, `{time}` elapsed M:SS, `{dist}` meters, `{mi}` miles, `{hr}` bpm, `{kcal}` machine calorie count, `{target}` target speed (`→3.0`).
 A placeholder with no data renders as nothing, and the leftover gap collapses.
+
+### Calories and the weighted vest
+
+The stats use a calorie estimate from the ACSM walking and running equations (the same model as `treadmill.py watch`), not the machine's count.
+The estimate uses belt speed, `weight_lb`, and `incline_pct`.
+The machine misreports its incline over BLE, so set `incline_pct` by hand (10% is about 6 degrees).
+
+Set `vest_lb` to the weight of your vest.
+The "Weighted Vest (20 lb)" menu item then adds that weight to your body weight while it is checked.
+The app keeps the check state in `~/.treadmill.state`, so it survives a restart.
+The recorder applies the load second by second, so putting the vest on mid-session counts only from then on.
+Changes to the weights apply to new data only; recorded calories do not change.
 
 ## CLI
 
@@ -97,10 +112,10 @@ When the app is not running, the CLI connects to the treadmill directly.
 
 The menubar app records belt use to a SQLite database at `~/.treadmill.db`.
 A session opens when the belt starts and closes when it stops, when a new workout starts on the console, or when the connection drops.
-While a session is open, the app writes an interval row about once a minute with the belt-moving seconds, distance, and average and maximum speed for that minute.
+While a session is open, the app writes an interval row about once a minute with the belt-moving seconds, distance, average and maximum speed, and estimated calories for that minute.
 Hourly and daily stats aggregate the interval rows, so time and distance land in the hour they happened in even when one session spans several hours.
 
-`treadmill stats` prints daily totals for the last 7 days (`--days N` for more) and today's hourly breakdown.
+`treadmill stats` prints daily totals (time, distance, calories, speeds) for the last 7 days (`--days N` for more) and today's hourly breakdown.
 It reads the database directly, so it works while the app runs and does not touch the treadmill.
 
 ### Stats screen
@@ -114,15 +129,16 @@ At the top, a control selects the time period: today, this week, this month, thi
 Below it, summary tiles show total time, distance, average and maximum speed, sessions, calories, and active days for the selected period.
 An activity heatmap follows, in the style of the GitHub contribution graph: today and this week show a box per hour; longer periods show a box per day, arranged in weekday rows and week columns.
 Color intensity encodes belt-moving time in that hour or day; hover a box for the exact numbers.
-A sessions table lists the sessions in the period.
+A sessions table lists the sessions in the period, with the vest weight for sessions where the vest was on.
 The page follows the system light or dark appearance.
 
 Tables:
 
 - `sessions` — one row per belt run: `started_at`, `ended_at`, `seconds` (belt-moving), `meters`, `max_kmh`, `kcal` (machine count).
-- `intervals` — the per-minute rows: `session_id`, `started_at`, `ended_at`, `seconds`, `meters`, `avg_kmh`, `max_kmh`.
+- `intervals` — the per-minute rows: `session_id`, `started_at`, `ended_at`, `seconds`, `meters`, `avg_kmh`, `max_kmh`, `kcal` (estimate), `vest_kg` (heaviest vest load during the interval; 0 for none).
 
 Timestamps are unix seconds.
+The first open after an upgrade adds the `kcal` and `vest_kg` columns and backfills an estimate for older intervals from their average speed, with no vest.
 
 ## Permissions
 

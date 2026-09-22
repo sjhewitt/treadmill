@@ -1,6 +1,5 @@
 //! Usage tracking in a SQLite database at ~/.treadmill.db.
-//! The menubar app records; `treadmill stats` (or a future stats screen)
-//! reads.
+//! The menubar app records; `treadmill stats` and the stats screen read.
 //!
 //! A session opens when the belt starts running. It closes when the belt
 //! stops, when the machine's counters reset (a new workout was started on
@@ -9,14 +8,20 @@
 //! and are written as an `intervals` row about once a minute. Hourly and
 //! daily stats aggregate the interval rows, so time and distance land in
 //! the hour they happened in even when one session spans several hours.
+//!
+//! Each interval also carries a calorie estimate. It integrates the
+//! estimate over every second the belt moves, at the speed and load of
+//! that second, so a vest put on mid-session counts only from then on.
 
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, TransactionBehavior};
 
 use crate::actor::{Belt, Snapshot};
+use crate::calories::Load;
+use crate::config;
 
 /// How often an open session's accumulated time and distance flush to disk.
 const FLUSH_EVERY: Duration = Duration::from_secs(60);
@@ -51,12 +56,47 @@ CREATE TABLE IF NOT EXISTS intervals (
 CREATE INDEX IF NOT EXISTS intervals_started ON intervals(started_at);
 ";
 
+/// Schema version 1 adds the calorie estimate to intervals:
+///   kcal    REAL  -- estimated kcal (see calories.rs)
+///   vest_kg REAL  -- heaviest vest load worn during the interval
+const MIGRATE_V1: &str = "
+ALTER TABLE intervals ADD COLUMN kcal REAL NOT NULL DEFAULT 0;
+ALTER TABLE intervals ADD COLUMN vest_kg REAL NOT NULL DEFAULT 0;
+";
+
 pub fn open_db() -> rusqlite::Result<Connection> {
-    let conn = Connection::open(db_path())?;
+    let mut conn = Connection::open(db_path())?;
     // WAL lets `treadmill stats` read while the app writes.
     let _ = conn.pragma_update(None, "journal_mode", "WAL");
+    // Wait for the other process instead of failing when the app and the
+    // CLI open the database at the same time.
+    conn.busy_timeout(Duration::from_secs(5))?;
     conn.execute_batch(SCHEMA)?;
+    migrate(&mut conn, &config::Watcher::new().get().load(false))?;
     Ok(conn)
+}
+
+/// Bring the schema up to date. Intervals recorded before version 1 get
+/// an estimate from their average speed and `backfill` (no vest).
+fn migrate(conn: &mut Connection, backfill: &Load) -> rusqlite::Result<()> {
+    // IMMEDIATE takes the write lock first, so two processes cannot both
+    // see version 0 and both add the columns.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version < 1 {
+        tx.execute_batch(MIGRATE_V1)?;
+        let rows: Vec<(i64, f64, i64)> = tx
+            .prepare("SELECT id, avg_kmh, seconds FROM intervals")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut up = tx.prepare("UPDATE intervals SET kcal = ?1 WHERE id = ?2")?;
+        for (id, kmh, secs) in rows {
+            up.execute(params![backfill.kcal(kmh, secs as f64), id])?;
+        }
+        drop(up);
+        tx.pragma_update(None, "user_version", 1)?;
+    }
+    tx.commit()
 }
 
 fn now_unix() -> i64 {
@@ -114,9 +154,15 @@ fn run(rx: mpsc::Receiver<Event>) {
         }
     };
     let mut t = Tracker::default();
+    let mut cfg = config::Watcher::new();
     loop {
         match rx.recv_timeout(Duration::from_secs(1)) {
-            Ok(Event::Data(s)) => t.on_data(&conn, &s),
+            Ok(Event::Data(s)) => {
+                // Re-read on each snapshot so config edits and the vest
+                // toggle apply at once. Both reads are cheap.
+                let load = cfg.get().load(config::vest_on());
+                t.on_data(&conn, &s, &load);
+            }
             Ok(Event::Disconnected) => t.close(&conn),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -140,6 +186,8 @@ struct Open {
     ivl_secs: i64,
     ivl_meters: i64,
     ivl_max_kmh: f64,
+    ivl_kcal: f64,
+    ivl_vest_kg: f64,
     /// Session totals across flushed intervals.
     tot_secs: i64,
     tot_meters: i64,
@@ -154,7 +202,7 @@ struct Tracker {
 }
 
 impl Tracker {
-    fn on_data(&mut self, conn: &Connection, s: &Snapshot) {
+    fn on_data(&mut self, conn: &Connection, s: &Snapshot, load: &Load) {
         // A counter that went backwards means a new workout was started on
         // the console; close the old session and let a new one open below.
         if let Some(o) = &self.open {
@@ -185,6 +233,8 @@ impl Tracker {
                 ivl_secs: 0,
                 ivl_meters: 0,
                 ivl_max_kmh: 0.0,
+                ivl_kcal: 0.0,
+                ivl_vest_kg: 0.0,
                 tot_secs: 0,
                 tot_meters: 0,
                 tot_max_kmh: 0.0,
@@ -196,7 +246,12 @@ impl Tracker {
         // The elapsed-time counter only ticks while the belt moves, so its
         // delta is belt-moving time regardless of pauses.
         if let (Some(prev), Some(cur)) = (o.last_secs, s.secs) {
-            o.ivl_secs += (cur as i64 - prev as i64).max(0);
+            let dt = (cur as i64 - prev as i64).max(0);
+            o.ivl_secs += dt;
+            if dt > 0 {
+                o.ivl_kcal += load.kcal(s.kmh, dt as f64);
+                o.ivl_vest_kg = o.ivl_vest_kg.max(load.vest_kg);
+            }
         }
         if s.secs.is_some() {
             o.last_secs = s.secs;
@@ -237,9 +292,20 @@ impl Tracker {
             };
             log_err(conn.execute(
                 "INSERT INTO intervals
-                     (session_id, started_at, ended_at, seconds, meters, avg_kmh, max_kmh)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![o.id, o.ivl_start, now, o.ivl_secs, o.ivl_meters, avg, o.ivl_max_kmh],
+                     (session_id, started_at, ended_at, seconds, meters, avg_kmh, max_kmh,
+                      kcal, vest_kg)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    o.id,
+                    o.ivl_start,
+                    now,
+                    o.ivl_secs,
+                    o.ivl_meters,
+                    avg,
+                    o.ivl_max_kmh,
+                    o.ivl_kcal,
+                    o.ivl_vest_kg
+                ],
             ));
             o.tot_secs += o.ivl_secs;
             o.tot_meters += o.ivl_meters;
@@ -257,6 +323,8 @@ impl Tracker {
         o.ivl_secs = 0;
         o.ivl_meters = 0;
         o.ivl_max_kmh = 0.0;
+        o.ivl_kcal = 0.0;
+        o.ivl_vest_kg = 0.0;
         o.last_flush = Instant::now();
     }
 
@@ -282,12 +350,14 @@ pub struct DayStat {
     pub meters: i64,
     pub max_kmh: f64,
     pub sessions: i64,
+    pub kcal: f64,
 }
 
 pub fn daily(conn: &Connection, days: u32) -> rusqlite::Result<Vec<DayStat>> {
     let mut st = conn.prepare(
         "SELECT date(started_at, 'unixepoch', 'localtime') AS day,
-                SUM(seconds), SUM(meters), MAX(max_kmh), COUNT(DISTINCT session_id)
+                SUM(seconds), SUM(meters), MAX(max_kmh), COUNT(DISTINCT session_id),
+                TOTAL(kcal)
          FROM intervals
          GROUP BY day
          ORDER BY day DESC
@@ -300,6 +370,7 @@ pub fn daily(conn: &Connection, days: u32) -> rusqlite::Result<Vec<DayStat>> {
             meters: r.get(2)?,
             max_kmh: r.get(3)?,
             sessions: r.get(4)?,
+            kcal: r.get(5)?,
         })
     })?;
     rows.collect()
@@ -309,12 +380,13 @@ pub struct HourStat {
     pub hour: String,
     pub seconds: i64,
     pub meters: i64,
+    pub kcal: f64,
 }
 
 pub fn hourly_today(conn: &Connection) -> rusqlite::Result<Vec<HourStat>> {
     let mut st = conn.prepare(
         "SELECT strftime('%H:00', started_at, 'unixepoch', 'localtime') AS hour,
-                SUM(seconds), SUM(meters)
+                SUM(seconds), SUM(meters), TOTAL(kcal)
          FROM intervals
          WHERE date(started_at, 'unixepoch', 'localtime') = date('now', 'localtime')
          GROUP BY hour
@@ -325,6 +397,7 @@ pub fn hourly_today(conn: &Connection) -> rusqlite::Result<Vec<HourStat>> {
             hour: r.get(0)?,
             seconds: r.get(1)?,
             meters: r.get(2)?,
+            kcal: r.get(3)?,
         })
     })?;
     rows.collect()
@@ -337,12 +410,13 @@ pub struct HourBucket {
     pub seconds: i64,
     pub meters: i64,
     pub max_kmh: f64,
+    pub kcal: f64,
 }
 
 pub fn hour_buckets(conn: &Connection) -> rusqlite::Result<Vec<HourBucket>> {
     let mut st = conn.prepare(
         "SELECT strftime('%Y-%m-%dT%H', started_at, 'unixepoch', 'localtime') AS t,
-                SUM(seconds), SUM(meters), MAX(max_kmh)
+                SUM(seconds), SUM(meters), MAX(max_kmh), TOTAL(kcal)
          FROM intervals
          GROUP BY t
          ORDER BY t",
@@ -353,6 +427,7 @@ pub fn hour_buckets(conn: &Connection) -> rusqlite::Result<Vec<HourBucket>> {
             seconds: r.get(1)?,
             meters: r.get(2)?,
             max_kmh: r.get(3)?,
+            kcal: r.get(4)?,
         })
     })?;
     rows.collect()
@@ -363,14 +438,20 @@ pub struct SessionStat {
     pub seconds: i64,
     pub meters: i64,
     pub max_kmh: f64,
-    pub kcal: Option<i64>,
+    /// Estimated, summed from the intervals.
+    pub kcal: f64,
+    /// Heaviest vest load worn during the session; 0 for none.
+    pub vest_kg: f64,
 }
 
 pub fn sessions(conn: &Connection) -> rusqlite::Result<Vec<SessionStat>> {
     let mut st = conn.prepare(
-        "SELECT started_at, seconds, meters, max_kmh, kcal
-         FROM sessions
-         ORDER BY started_at",
+        "SELECT s.started_at, s.seconds, s.meters, s.max_kmh,
+                TOTAL(i.kcal), COALESCE(MAX(i.vest_kg), 0.0)
+         FROM sessions s
+         LEFT JOIN intervals i ON i.session_id = s.id
+         GROUP BY s.id
+         ORDER BY s.started_at",
     )?;
     let rows = st.query_map([], |r| {
         Ok(SessionStat {
@@ -379,6 +460,7 @@ pub fn sessions(conn: &Connection) -> rusqlite::Result<Vec<SessionStat>> {
             meters: r.get(2)?,
             max_kmh: r.get(3)?,
             kcal: r.get(4)?,
+            vest_kg: r.get(5)?,
         })
     })?;
     rows.collect()
@@ -388,9 +470,16 @@ pub fn sessions(conn: &Connection) -> rusqlite::Result<Vec<SessionStat>> {
 mod tests {
     use super::*;
 
+    const LOAD: Load = Load {
+        body_kg: 80.0,
+        vest_kg: 0.0,
+        grade: 0.1,
+    };
+
     fn mem() -> Connection {
-        let c = Connection::open_in_memory().unwrap();
+        let mut c = Connection::open_in_memory().unwrap();
         c.execute_batch(SCHEMA).unwrap();
+        migrate(&mut c, &LOAD).unwrap();
         c
     }
 
@@ -409,11 +498,11 @@ mod tests {
     fn records_a_session() {
         let c = mem();
         let mut t = Tracker::default();
-        t.on_data(&c, &snap(Belt::Running, 10, 5, 3.2));
+        t.on_data(&c, &snap(Belt::Running, 10, 5, 3.2), &LOAD);
         for i in 1..=5 {
-            t.on_data(&c, &snap(Belt::Running, 10 + i, 5 + i as u32, 3.2));
+            t.on_data(&c, &snap(Belt::Running, 10 + i, 5 + i as u32, 3.2), &LOAD);
         }
-        t.on_data(&c, &snap(Belt::Stopped, 15, 10, 0.0));
+        t.on_data(&c, &snap(Belt::Stopped, 15, 10, 0.0), &LOAD);
         let (secs, meters, max): (i64, i64, f64) = c
             .query_row("SELECT seconds, meters, max_kmh FROM sessions", [], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
@@ -432,13 +521,13 @@ mod tests {
     fn pause_does_not_accumulate() {
         let c = mem();
         let mut t = Tracker::default();
-        t.on_data(&c, &snap(Belt::Running, 0, 0, 3.2));
-        t.on_data(&c, &snap(Belt::Running, 2, 3, 3.2));
+        t.on_data(&c, &snap(Belt::Running, 0, 0, 3.2), &LOAD);
+        t.on_data(&c, &snap(Belt::Running, 2, 3, 3.2), &LOAD);
         // Paused: counters freeze, speed reads stale.
         for _ in 0..5 {
-            t.on_data(&c, &snap(Belt::Paused, 2, 3, 3.2));
+            t.on_data(&c, &snap(Belt::Paused, 2, 3, 3.2), &LOAD);
         }
-        t.on_data(&c, &snap(Belt::Running, 3, 4, 3.2));
+        t.on_data(&c, &snap(Belt::Running, 3, 4, 3.2), &LOAD);
         t.close(&c);
         let (secs, meters): (i64, i64) = c
             .query_row("SELECT seconds, meters FROM sessions", [], |r| {
@@ -453,11 +542,11 @@ mod tests {
     fn counter_reset_starts_new_session() {
         let c = mem();
         let mut t = Tracker::default();
-        t.on_data(&c, &snap(Belt::Running, 10, 20, 3.2));
-        t.on_data(&c, &snap(Belt::Running, 12, 22, 3.2));
+        t.on_data(&c, &snap(Belt::Running, 10, 20, 3.2), &LOAD);
+        t.on_data(&c, &snap(Belt::Running, 12, 22, 3.2), &LOAD);
         // New workout started on the console: counters restart from zero.
-        t.on_data(&c, &snap(Belt::Running, 0, 0, 2.0));
-        t.on_data(&c, &snap(Belt::Running, 1, 1, 2.0));
+        t.on_data(&c, &snap(Belt::Running, 0, 0, 2.0), &LOAD);
+        t.on_data(&c, &snap(Belt::Running, 1, 1, 2.0), &LOAD);
         t.close(&c);
         let n: i64 = c
             .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
@@ -469,11 +558,50 @@ mod tests {
     fn empty_session_is_dropped() {
         let c = mem();
         let mut t = Tracker::default();
-        t.on_data(&c, &snap(Belt::Running, 10, 5, 0.0));
-        t.on_data(&c, &snap(Belt::Stopped, 10, 5, 0.0));
+        t.on_data(&c, &snap(Belt::Running, 10, 5, 0.0), &LOAD);
+        t.on_data(&c, &snap(Belt::Stopped, 10, 5, 0.0), &LOAD);
         let n: i64 = c
             .query_row("SELECT COUNT(*) FROM sessions", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn estimates_calories_with_vest() {
+        let c = mem();
+        let vest = Load { vest_kg: 8.0, ..LOAD };
+        let mut t = Tracker::default();
+        t.on_data(&c, &snap(Belt::Running, 0, 0, 4.8), &LOAD);
+        for i in 1..=60 {
+            t.on_data(&c, &snap(Belt::Running, i, i as u32, 4.8), &LOAD);
+        }
+        // The vest goes on mid-session: only the later seconds carry it.
+        for i in 61..=120 {
+            t.on_data(&c, &snap(Belt::Running, i, i as u32, 4.8), &vest);
+        }
+        t.close(&c);
+        let s = &sessions(&c).unwrap()[0];
+        let want = LOAD.kcal(4.8, 60.0) + vest.kcal(4.8, 60.0);
+        assert!((s.kcal - want).abs() < 1e-9, "{} vs {want}", s.kcal);
+        assert_eq!(s.vest_kg, 8.0);
+    }
+
+    #[test]
+    fn migration_backfills_old_intervals() {
+        let mut c = Connection::open_in_memory().unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        c.execute_batch(
+            "INSERT INTO sessions (id, started_at, seconds, meters) VALUES (1, 0, 600, 800);
+             INSERT INTO intervals
+                 (session_id, started_at, ended_at, seconds, meters, avg_kmh, max_kmh)
+             VALUES (1, 0, 600, 600, 800, 4.8, 5.0);",
+        )
+        .unwrap();
+        migrate(&mut c, &LOAD).unwrap();
+        // A second open finds version 1 and leaves the rows alone.
+        migrate(&mut c, &Load { body_kg: 1.0, ..LOAD }).unwrap();
+        let s = &sessions(&c).unwrap()[0];
+        assert!((s.kcal - LOAD.kcal(4.8, 600.0)).abs() < 1e-9);
+        assert_eq!(s.vest_kg, 0.0);
     }
 }
