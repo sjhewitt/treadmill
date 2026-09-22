@@ -330,6 +330,60 @@ pub fn hourly_today(conn: &Connection) -> rusqlite::Result<Vec<HourStat>> {
     rows.collect()
 }
 
+/// One local-time hour bucket, for the stats page. `t` is
+/// "YYYY-MM-DDTHH", zero-padded so string order is time order.
+pub struct HourBucket {
+    pub t: String,
+    pub seconds: i64,
+    pub meters: i64,
+    pub max_kmh: f64,
+}
+
+pub fn hour_buckets(conn: &Connection) -> rusqlite::Result<Vec<HourBucket>> {
+    let mut st = conn.prepare(
+        "SELECT strftime('%Y-%m-%dT%H', started_at, 'unixepoch', 'localtime') AS t,
+                SUM(seconds), SUM(meters), MAX(max_kmh)
+         FROM intervals
+         GROUP BY t
+         ORDER BY t",
+    )?;
+    let rows = st.query_map([], |r| {
+        Ok(HourBucket {
+            t: r.get(0)?,
+            seconds: r.get(1)?,
+            meters: r.get(2)?,
+            max_kmh: r.get(3)?,
+        })
+    })?;
+    rows.collect()
+}
+
+pub struct SessionStat {
+    pub started_at: i64,
+    pub seconds: i64,
+    pub meters: i64,
+    pub max_kmh: f64,
+    pub kcal: Option<i64>,
+}
+
+pub fn sessions(conn: &Connection) -> rusqlite::Result<Vec<SessionStat>> {
+    let mut st = conn.prepare(
+        "SELECT started_at, seconds, meters, max_kmh, kcal
+         FROM sessions
+         ORDER BY started_at",
+    )?;
+    let rows = st.query_map([], |r| {
+        Ok(SessionStat {
+            started_at: r.get(0)?,
+            seconds: r.get(1)?,
+            meters: r.get(2)?,
+            max_kmh: r.get(3)?,
+            kcal: r.get(4)?,
+        })
+    })?;
+    rows.collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

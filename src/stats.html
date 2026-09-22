@@ -1,0 +1,442 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Treadmill Stats</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --page: #f9f9f7;
+    --surface: #fcfcfb;
+    --ink: #0b0b0b;
+    --ink2: #52514e;
+    --muted: #898781;
+    --border: rgba(11, 11, 11, 0.10);
+    --accent: #2a78d6;
+    /* Heatmap ramp: sequential blue, light -> dark (reference steps
+       100/250/450/650); zero cells recede toward the surface. */
+    --lv0: #efeee9;
+    --lv1: #cde2fb;
+    --lv2: #86b6ef;
+    --lv3: #2a78d6;
+    --lv4: #104281;
+    --cell: 14px;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --page: #0d0d0d;
+      --surface: #1a1a19;
+      --ink: #ffffff;
+      --ink2: #c3c2b7;
+      --border: rgba(255, 255, 255, 0.10);
+      --accent: #3987e5;
+      /* Same ramp re-stepped for the dark surface (700/550/450/250). */
+      --lv0: #242423;
+      --lv1: #0d366b;
+      --lv2: #1c5cab;
+      --lv3: #2a78d6;
+      --lv4: #86b6ef;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--page);
+    color: var(--ink);
+    font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  .wrap { max-width: 900px; margin: 0 auto; padding: 28px 20px 48px; }
+  header { display: flex; align-items: baseline; gap: 12px; margin-bottom: 16px; }
+  h1 { font-size: 20px; margin: 0; }
+  .sub { color: var(--muted); font-size: 12px; }
+  h2 { font-size: 14px; font-weight: 600; margin: 0 0 10px; }
+
+  .periods {
+    display: inline-flex; gap: 2px; padding: 3px;
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 10px; margin-bottom: 16px;
+  }
+  .periods button {
+    border: 0; background: none; color: var(--ink2); font: inherit;
+    padding: 5px 13px; border-radius: 7px; cursor: pointer;
+  }
+  .periods button:hover { color: var(--ink); }
+  .periods button.on { background: var(--accent); color: #fff; font-weight: 600; }
+
+  .tiles {
+    display: grid; grid-template-columns: repeat(auto-fill, minmax(128px, 1fr));
+    gap: 10px; margin-bottom: 16px;
+  }
+  .tile {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 10px; padding: 11px 14px 12px;
+  }
+  .tile .label { font-size: 12px; color: var(--ink2); }
+  .tile .value { font-size: 23px; font-weight: 600; margin-top: 1px; white-space: nowrap; }
+  .tile .unit { font-size: 13px; font-weight: 400; color: var(--muted); margin-left: 2px; }
+
+  .card {
+    background: var(--surface); border: 1px solid var(--border);
+    border-radius: 10px; padding: 16px; margin-bottom: 16px;
+  }
+  .card-head { display: flex; align-items: baseline; justify-content: space-between; }
+
+  .legend { display: flex; align-items: center; gap: 4px; font-size: 11px; color: var(--muted); }
+  .legend .sw { width: 11px; height: 11px; border-radius: 3px; }
+
+  .heat-scroll { overflow-x: auto; padding-bottom: 2px; }
+  .heat { display: grid; gap: 3px; width: max-content; }
+  .cell {
+    width: var(--cell); height: var(--cell); border-radius: 3px; background: var(--lv0);
+  }
+  .cell.lv1 { background: var(--lv1); }
+  .cell.lv2 { background: var(--lv2); }
+  .cell.lv3 { background: var(--lv3); }
+  .cell.lv4 { background: var(--lv4); }
+  .cell.pad { visibility: hidden; }
+  .cell:hover { outline: 1.5px solid var(--ink); outline-offset: 0.5px; }
+  .hl {
+    font-size: 10px; color: var(--muted); align-self: center; white-space: nowrap;
+  }
+  .hl.row { padding-right: 6px; text-align: right; }
+  .hl.col { align-self: end; }
+
+  .tooltip {
+    position: absolute; z-index: 10; pointer-events: none;
+    background: var(--ink); color: var(--page);
+    font-size: 12px; padding: 4px 8px; border-radius: 6px; white-space: nowrap;
+  }
+
+  table { border-collapse: collapse; width: 100%; font-size: 13px; }
+  th {
+    text-align: left; font-weight: 500; color: var(--ink2); font-size: 12px;
+    padding: 4px 10px 6px 0; border-bottom: 1px solid var(--border);
+  }
+  td { padding: 5px 10px 5px 0; border-bottom: 1px solid var(--border); }
+  tr:last-child td { border-bottom: 0; }
+  th.num, td.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .empty { color: var(--muted); padding: 10px 0; }
+  .foot { color: var(--muted); font-size: 12px; margin-top: 8px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Treadmill stats</h1>
+    <div class="sub" id="generated"></div>
+  </header>
+  <nav class="periods" id="periods" aria-label="Time period"></nav>
+  <section class="tiles" id="tiles"></section>
+  <section class="card">
+    <div class="card-head">
+      <h2 id="heat-title"></h2>
+      <div class="legend" id="legend"></div>
+    </div>
+    <div class="heat-scroll"><div class="heat" id="heat"></div></div>
+  </section>
+  <section class="card">
+    <h2>Sessions</h2>
+    <div id="sessions"></div>
+  </section>
+</div>
+<div class="tooltip" id="tip" hidden></div>
+<script>
+"use strict";
+/*__DATA__*/
+
+const MPH_PER_KMH = 1 / 1.60934;
+const M_PER_MI = 1609.344;
+const MONTHS = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+const WDAYS = ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"];
+const PERIODS = [
+  ["today", "Today"], ["week", "This week"], ["month", "This month"],
+  ["year", "This year"], ["all", "All time"],
+];
+
+const pad = n => String(n).padStart(2, "0");
+const dkey = d => d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate());
+const fromKey = k => new Date(+k.slice(0, 4), +k.slice(5, 7) - 1, +k.slice(8, 10));
+
+// hourMap: "YYYY-MM-DDTHH" -> {s, m}; dayMap: "YYYY-MM-DD" -> {s, m}
+const hourMap = new Map(), dayMap = new Map();
+for (const [t, s, m] of HOURS) {
+  hourMap.set(t, { s, m });
+  const dk = t.slice(0, 10);
+  const d = dayMap.get(dk) || { s: 0, m: 0 };
+  d.s += s; d.m += m;
+  dayMap.set(dk, d);
+}
+const firstDay = HOURS.length ? HOURS[0][0].slice(0, 10) : null;
+
+let period = "today";
+
+function periodStart() {
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  switch (period) {
+    case "today": return today;
+    case "week": {
+      const d = new Date(today);
+      d.setDate(d.getDate() - ((d.getDay() + 6) % 7)); // back to Monday
+      return d;
+    }
+    case "month": return new Date(now.getFullYear(), now.getMonth(), 1);
+    case "year": return new Date(now.getFullYear(), 0, 1);
+    default: return firstDay ? fromKey(firstDay) : today;
+  }
+}
+
+function fmtDur(s) {
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
+  if (h) return h + "h " + m + "m";
+  if (m) return m + "m";
+  return s + "s";
+}
+const fmtMi = m => (m / M_PER_MI).toFixed(2);
+const hourName = h => (h % 12 || 12) + (h < 12 ? "am" : "pm");
+function fmtDay(d, withYear) {
+  let t = WDAYS[(d.getDay() + 6) % 7] + " " + MONTHS[d.getMonth()] + " " + d.getDate();
+  if (withYear) t += ", " + d.getFullYear();
+  return t;
+}
+
+const hourLv = s => s <= 0 ? 0 : s < 900 ? 1 : s < 1800 ? 2 : s < 2700 ? 3 : 4;
+const dayLv = s => s <= 0 ? 0 : s < 1800 ? 1 : s < 3600 ? 2 : s < 7200 ? 3 : 4;
+
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function cell(lv, tipText) {
+  const c = el("div", "cell" + (lv ? " lv" + lv : ""));
+  c.dataset.tip = tipText;
+  c.setAttribute("role", "img");
+  c.setAttribute("aria-label", tipText);
+  return c;
+}
+
+// ---- summary tiles ----
+
+function renderTiles(start) {
+  const startKey = dkey(start) + "T00";
+  let s = 0, m = 0, maxKmh = 0;
+  const days = new Set();
+  for (const [t, hs, hm, hx] of HOURS) {
+    if (t < startKey) continue;
+    s += hs; m += hm;
+    if (hx > maxKmh) maxKmh = hx;
+    days.add(t.slice(0, 10));
+  }
+  const startMs = start.getTime();
+  let nSessions = 0, kcal = 0, anyKcal = false;
+  for (const [st, , , , k] of SESSIONS) {
+    if (st * 1000 < startMs) continue;
+    nSessions++;
+    if (k != null) { kcal += k; anyKcal = true; }
+  }
+  const tiles = [
+    ["Time", fmtDur(s), ""],
+    ["Distance", fmtMi(m), "mi"],
+    ["Avg speed", s ? (m / s * 3.6 * MPH_PER_KMH).toFixed(1) : "—", s ? "mph" : ""],
+    ["Max speed", maxKmh ? (maxKmh * MPH_PER_KMH).toFixed(1) : "—", maxKmh ? "mph" : ""],
+    ["Sessions", String(nSessions), ""],
+    ["Calories", anyKcal ? String(kcal) : "—", anyKcal ? "kcal" : ""],
+  ];
+  if (period !== "today") tiles.push(["Active days", String(days.size), ""]);
+  const box = document.getElementById("tiles");
+  box.replaceChildren();
+  for (const [label, value, unit] of tiles) {
+    const t = el("div", "tile");
+    t.append(el("div", "label", label));
+    const v = el("div", "value", value);
+    if (unit) v.append(el("span", "unit", unit));
+    t.append(v);
+    box.append(t);
+  }
+}
+
+// ---- heatmap ----
+
+// Today and this week get a box per hour; longer periods a box per day.
+function renderHeat(start) {
+  const heat = document.getElementById("heat");
+  heat.replaceChildren();
+  const hourly = period === "today" || period === "week";
+  document.getElementById("heat-title").textContent =
+    hourly ? "Activity by hour" : "Activity by day";
+  renderLegend(hourly);
+  if (hourly) renderHourGrid(heat, start);
+  else renderDayGrid(heat, start);
+  // A wide grid (all time) starts scrolled to the most recent weeks.
+  const sc = heat.parentElement;
+  sc.scrollLeft = sc.scrollWidth;
+}
+
+function renderLegend(hourly) {
+  const box = document.getElementById("legend");
+  box.replaceChildren("Less");
+  for (let lv = 0; lv <= 4; lv++) box.append(el("span", "sw cell" + (lv ? " lv" + lv : "")));
+  box.append("More");
+  box.title = hourly
+    ? "Belt-moving time per hour: none, under 15m, 15–30m, 30–45m, over 45m"
+    : "Belt-moving time per day: none, under 30m, 30–60m, 1–2h, over 2h";
+}
+
+function renderHourGrid(heat, start) {
+  heat.style.gridTemplateColumns = "auto repeat(24, var(--cell))";
+  heat.append(el("div"));
+  for (let h = 0; h < 24; h++) {
+    heat.append(el("div", "hl col", h % 6 === 0 ? hourName(h) : ""));
+  }
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  for (let d = new Date(start); d <= today; d.setDate(d.getDate() + 1)) {
+    const dk = dkey(d);
+    heat.append(el("div", "hl row",
+      period === "today" ? MONTHS[d.getMonth()] + " " + d.getDate() : WDAYS[(d.getDay() + 6) % 7]));
+    for (let h = 0; h < 24; h++) {
+      const b = hourMap.get(dk + "T" + pad(h));
+      const when = fmtDay(d) + ", " + hourName(h) + "–" + hourName((h + 1) % 24);
+      heat.append(cell(hourLv(b ? b.s : 0),
+        b ? when + " · " + fmtDur(b.s) + " · " + fmtMi(b.m) + " mi" : when + " · no activity"));
+    }
+  }
+}
+
+function renderDayGrid(heat, start) {
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  // GitHub-style: one column per week starting Monday, one row per weekday.
+  const gridStart = new Date(start);
+  gridStart.setDate(gridStart.getDate() - ((gridStart.getDay() + 6) % 7));
+  const weeks = Math.floor((today - gridStart) / (7 * 86400000)) + 1;
+  heat.style.gridTemplateColumns = "auto repeat(" + weeks + ", var(--cell))";
+  // Month labels along the top, at each month's first week.
+  heat.append(el("div"));
+  let lastMonth = -1, lastLabelCol = -10;
+  for (let w = 0; w < weeks; w++) {
+    let monday = new Date(gridStart);
+    monday.setDate(monday.getDate() + w * 7);
+    if (monday < start) monday = start; // first week may begin before the range
+    const label = el("div", "hl col");
+    if (monday.getMonth() !== lastMonth && w - lastLabelCol >= 3) {
+      label.textContent = MONTHS[monday.getMonth()];
+      lastLabelCol = w;
+    }
+    lastMonth = monday.getMonth();
+    heat.append(label);
+  }
+  for (let dow = 0; dow < 7; dow++) {
+    heat.append(el("div", "hl row", dow % 2 === 0 ? WDAYS[dow] : ""));
+    for (let w = 0; w < weeks; w++) {
+      const d = new Date(gridStart);
+      d.setDate(d.getDate() + w * 7 + dow);
+      if (d < start || d > today) {
+        heat.append(el("div", "cell pad"));
+        continue;
+      }
+      const b = dayMap.get(dkey(d));
+      const when = fmtDay(d, period === "all");
+      heat.append(cell(dayLv(b ? b.s : 0),
+        b ? when + " · " + fmtDur(b.s) + " · " + fmtMi(b.m) + " mi" : when + " · no activity"));
+    }
+  }
+}
+
+// ---- sessions table ----
+
+function renderSessions(start) {
+  const box = document.getElementById("sessions");
+  box.replaceChildren();
+  const startMs = start.getTime();
+  const rows = SESSIONS.filter(s => s[0] * 1000 >= startMs).reverse();
+  if (!rows.length) {
+    box.append(el("div", "empty", "No sessions in this period."));
+    return;
+  }
+  const table = el("table");
+  const thead = el("thead");
+  const hr = el("tr");
+  for (const [name, num] of [["Date", 0], ["Start", 0], ["Duration", 1],
+                             ["Distance", 1], ["Avg", 1], ["Max", 1], ["Calories", 1]]) {
+    hr.append(el("th", num ? "num" : "", name));
+  }
+  thead.append(hr);
+  table.append(thead);
+  const tbody = el("tbody");
+  const shown = rows.slice(0, 20);
+  const thisYear = new Date().getFullYear();
+  for (const [st, s, m, x, k] of shown) {
+    const d = new Date(st * 1000);
+    const tr = el("tr");
+    tr.append(el("td", "", fmtDay(d, d.getFullYear() !== thisYear)));
+    tr.append(el("td", "", d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })));
+    tr.append(el("td", "num", fmtDur(s)));
+    tr.append(el("td", "num", fmtMi(m) + " mi"));
+    tr.append(el("td", "num", s ? (m / s * 3.6 * MPH_PER_KMH).toFixed(1) + " mph" : "—"));
+    tr.append(el("td", "num", (x * MPH_PER_KMH).toFixed(1) + " mph"));
+    tr.append(el("td", "num", k != null ? String(k) : "—"));
+    tbody.append(tr);
+  }
+  table.append(tbody);
+  box.append(table);
+  if (rows.length > shown.length) {
+    box.append(el("div", "foot", "Showing latest " + shown.length + " of " + rows.length + " sessions."));
+  }
+}
+
+// ---- tooltip ----
+
+const tip = document.getElementById("tip");
+document.addEventListener("mouseover", e => {
+  const c = e.target.closest("[data-tip]");
+  if (!c) { tip.hidden = true; return; }
+  tip.textContent = c.dataset.tip;
+  tip.hidden = false;
+  const r = c.getBoundingClientRect();
+  const tr = tip.getBoundingClientRect();
+  let x = r.left + r.width / 2 - tr.width / 2;
+  x = Math.max(6, Math.min(x, innerWidth - tr.width - 6));
+  tip.style.left = x + scrollX + "px";
+  tip.style.top = r.top + scrollY - tr.height - 7 + "px";
+});
+
+// ---- top level ----
+
+function render() {
+  const start = periodStart();
+  renderTiles(start);
+  renderHeat(start);
+  renderSessions(start);
+  for (const b of document.querySelectorAll(".periods button")) {
+    b.classList.toggle("on", b.dataset.period === period);
+  }
+}
+
+{
+  const h = location.hash.slice(1);
+  if (PERIODS.some(p => p[0] === h)) period = h;
+  const nav = document.getElementById("periods");
+  for (const [id, label] of PERIODS) {
+    const b = el("button", "", label);
+    b.dataset.period = id;
+    b.addEventListener("click", () => {
+      period = id;
+      // Deep-linkable in a browser; the app's webview has an opaque
+      // origin where this can throw, and there it doesn't matter.
+      try { history.replaceState(null, "", "#" + id); } catch {}
+      render();
+    });
+    nav.append(b);
+  }
+  document.getElementById("generated").textContent =
+    "Generated " + GENERATED + " — reopen for fresh data";
+  render();
+}
+</script>
+</body>
+</html>

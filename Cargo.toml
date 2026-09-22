@@ -20,6 +20,7 @@ tray-icon = "0.19"
 global-hotkey = "0.6"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
+wry = "0.56.1"
 
 [profile.release]
 strip = true

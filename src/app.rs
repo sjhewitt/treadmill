@@ -7,9 +7,13 @@ use std::time::{Duration, Instant};
 
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
-use tao::event::{Event, StartCause};
-use tao::event_loop::{ControlFlow, EventLoopBuilder};
-use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
+use tao::dpi::LogicalSize;
+use tao::event::{Event, StartCause, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopWindowTarget};
+use tao::platform::macos::{
+    ActivationPolicy, EventLoopExtMacOS, EventLoopWindowTargetExtMacOS,
+};
+use tao::window::{Window, WindowBuilder};
 use tokio::sync::mpsc;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{TrayIcon, TrayIconBuilder};
@@ -21,6 +25,60 @@ enum UiEvent {
     Update(Update),
     Menu(MenuEvent),
     Hotkey(GlobalHotKeyEvent),
+}
+
+/// The stats screen: a window with a WKWebView showing the generated page.
+/// Dropping it closes the window.
+struct StatsWindow {
+    window: Window,
+    webview: wry::WebView,
+}
+
+impl StatsWindow {
+    /// Create the window, or refresh and focus an existing one.
+    /// The app runs with the Accessory activation policy (no Dock icon), so
+    /// the window would open behind other apps; switch to Regular while a
+    /// window is open and activate it explicitly.
+    fn open(existing: &mut Option<StatsWindow>, target: &EventLoopWindowTarget<UiEvent>) {
+        let html = match crate::page::html() {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("stats page: {e}");
+                return;
+            }
+        };
+        target.set_activation_policy_at_runtime(ActivationPolicy::Regular);
+        if let Some(sw) = existing {
+            if sw.webview.load_html(&html).is_ok() {
+                sw.window.set_focus();
+                return;
+            }
+            // Reload failed; fall through and rebuild the window.
+        }
+        let window = match WindowBuilder::new()
+            .with_title("Treadmill Stats")
+            .with_inner_size(LogicalSize::new(980.0, 760.0))
+            .build(target)
+        {
+            Ok(w) => w,
+            Err(e) => {
+                eprintln!("stats window: {e}");
+                return;
+            }
+        };
+        match wry::WebViewBuilder::new().with_html(html).build(&window) {
+            Ok(webview) => {
+                window.set_focus();
+                *existing = Some(StatsWindow { window, webview });
+            }
+            Err(e) => eprintln!("stats webview: {e}"),
+        }
+    }
+
+    fn close(existing: &mut Option<StatsWindow>, target: &EventLoopWindowTarget<UiEvent>) {
+        *existing = None;
+        target.set_activation_policy_at_runtime(ActivationPolicy::Accessory);
+    }
 }
 
 /// Rebuild the preset-speed section (its own separator plus one item per
@@ -111,6 +169,7 @@ pub fn run() -> ! {
     let up5_item = MenuItem::new("Faster +0.5\t⌃⌥⌘→", false, None);
     let dn5_item = MenuItem::new("Slower −0.5\t⌃⌥⌘←", false, None);
     let connect_item = CheckMenuItem::new("Connect to Treadmill", true, true, None);
+    let stats_item = MenuItem::new("Stats…", true, None);
     let settings_item = MenuItem::new("Menubar Display…", true, None);
     let quit_item = MenuItem::new("Quit Treadmill", true, None);
     menu.append_items(&[
@@ -128,6 +187,7 @@ pub fn run() -> ! {
         &dn5_item,
         &PredefinedMenuItem::separator(),
         &connect_item,
+        &stats_item,
         &settings_item,
         &quit_item,
     ])
@@ -178,9 +238,10 @@ pub fn run() -> ! {
     let mut speed_presets: Vec<MenuItem> = Vec::new();
     let mut speed_sep: Option<PredefinedMenuItem> = None;
     let mut built_speeds: Vec<f64> = Vec::new();
+    let mut stats_win: Option<StatsWindow> = None;
     let mut quitting = false;
 
-    event_loop.run(move |event, _, control_flow| {
+    event_loop.run(move |event, elwt, control_flow| {
         // Wake once a second so config edits apply even while idle.
         // Never overwrite a pending exit.
         *control_flow = if quitting {
@@ -319,6 +380,8 @@ pub fn run() -> ! {
                 } else if id == connect_item.id() {
                     // The check item toggles itself on click; mirror its state.
                     send(CmdKind::SetEnabled(connect_item.is_checked()));
+                } else if id == stats_item.id() {
+                    StatsWindow::open(&mut stats_win, elwt);
                 } else if id == settings_item.id() {
                     config::write_default_if_missing();
                     let _ = std::process::Command::new("open")
@@ -331,6 +394,13 @@ pub fn run() -> ! {
                 if let Some((_, kind)) = bindings.iter().find(|(id, _)| *id == e.id) {
                     send(kind.clone());
                 }
+            }
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                window_id,
+                ..
+            } if stats_win.as_ref().is_some_and(|s| s.window.id() == window_id) => {
+                StatsWindow::close(&mut stats_win, elwt);
             }
             _ => {}
         }

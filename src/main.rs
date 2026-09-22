@@ -12,6 +12,7 @@ mod ble;
 mod config;
 mod ftms;
 mod ipc;
+mod page;
 mod stats;
 
 use std::time::Duration;
@@ -61,6 +62,12 @@ enum Command {
         /// Days of daily history to show
         #[arg(long, default_value_t = 7)]
         days: u32,
+        /// Open the stats page in the browser instead
+        #[arg(long)]
+        open: bool,
+        /// Write the stats page and print its path, without opening it
+        #[arg(long)]
+        html: bool,
     },
     /// Show device info and the supported speed range
     Info,
@@ -76,7 +83,12 @@ fn main() -> Result<()> {
             anyhow::bail!("the menubar app is macOS-only; use a subcommand");
         }
         // Stats reads the database directly; no app or treadmill needed.
-        Some(Command::Stats { days }) => print_stats(days),
+        Some(Command::Stats { open: true, .. }) => page::open(),
+        Some(Command::Stats { html: true, .. }) => {
+            println!("{}", page::write()?.display());
+            Ok(())
+        }
+        Some(Command::Stats { days, .. }) => print_stats(days),
         Some(cmd) => tokio::runtime::Runtime::new()?.block_on(cli_main(cmd)),
     }
 }

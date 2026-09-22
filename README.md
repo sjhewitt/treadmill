@@ -85,6 +85,7 @@ treadmill connect on     # menubar app: reconnect
 treadmill connect watch  # menubar app: disconnect, reconnect when the treadmill returns
 treadmill status
 treadmill stats          # daily totals and today's hourly breakdown
+treadmill stats --open   # open the stats page in the browser
 treadmill info
 ```
 
@@ -101,7 +102,20 @@ Hourly and daily stats aggregate the interval rows, so time and distance land in
 
 `treadmill stats` prints daily totals for the last 7 days (`--days N` for more) and today's hourly breakdown.
 It reads the database directly, so it works while the app runs and does not touch the treadmill.
-The database is the data source for a future stats screen.
+
+### Stats screen
+
+The "Stats…" menu item opens the stats screen in an app window (a WKWebView, via `wry`).
+Clicking the item again refreshes the data and brings the window to the front.
+The screen is a self-contained HTML page generated from the database, so it needs no server.
+`treadmill stats --open` opens the same page in the default browser instead, and `treadmill stats --html` writes the page and prints its path without opening it.
+
+At the top, a control selects the time period: today, this week, this month, this year, or all time.
+Below it, summary tiles show total time, distance, average and maximum speed, sessions, calories, and active days for the selected period.
+An activity heatmap follows, in the style of the GitHub contribution graph: today and this week show a box per hour; longer periods show a box per day, arranged in weekday rows and week columns.
+Color intensity encodes belt-moving time in that hour or day; hover a box for the exact numbers.
+A sessions table lists the sessions in the period.
+The page follows the system light or dark appearance.
 
 Tables:
 
