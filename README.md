@@ -83,6 +83,7 @@ The machine misreports its incline over BLE, so set `incline_pct` by hand (10% i
 
 Set `vest_lb` to the weight of your vest.
 The "Weighted Vest (20 lb)" menu item then adds that weight to your body weight while it is checked.
+The vest adds to the cost of moving only: the resting part of the estimate (1 MET) uses body weight alone.
 The app keeps the check state in `~/.treadmill.state`, so it survives a restart.
 The recorder applies the load second by second, so putting the vest on mid-session counts only from then on.
 Changes to the weights apply to new data only; recorded calories do not change.

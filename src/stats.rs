@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection, TransactionBehavior};
 
 use crate::actor::{Belt, Snapshot};
-use crate::calories::Load;
+use crate::calories::{self, Load};
 use crate::config;
 
 /// How often an open session's accumulated time and distance flush to disk.
@@ -95,6 +95,17 @@ fn migrate(conn: &mut Connection, backfill: &Load) -> rusqlite::Result<()> {
         }
         drop(up);
         tx.pragma_update(None, "user_version", 1)?;
+    }
+    if version < 2 {
+        // Version 1 scaled the resting term by the vest too; take that part
+        // out. vest_kg is the heaviest load in the interval, so an interval
+        // where the vest went on or off loses a few seconds' worth too many.
+        tx.execute(
+            "UPDATE intervals SET kcal = kcal - ?1 * vest_kg * seconds / 60.0
+             WHERE vest_kg > 0",
+            params![calories::rest_kcal_per_min(1.0)],
+        )?;
+        tx.pragma_update(None, "user_version", 2)?;
     }
     tx.commit()
 }
@@ -603,5 +614,39 @@ mod tests {
         let s = &sessions(&c).unwrap()[0];
         assert!((s.kcal - LOAD.kcal(4.8, 600.0)).abs() < 1e-9);
         assert_eq!(s.vest_kg, 0.0);
+    }
+
+    #[test]
+    fn migration_removes_vest_from_resting_term() {
+        let mut c = Connection::open_in_memory().unwrap();
+        c.execute_batch(SCHEMA).unwrap();
+        c.execute_batch(MIGRATE_V1).unwrap();
+        c.pragma_update(None, "user_version", 1).unwrap();
+        let vest = Load { vest_kg: 8.0, ..LOAD };
+        // Version 1 counted the vest in the resting term: 10 minutes of
+        // 3.5 ml/kg/min * 8 kg * 0.005 kcal/ml = 1.4 kcal too many.
+        let old = vest.kcal(4.8, 600.0) + 1.4;
+        c.execute(
+            "INSERT INTO sessions (id, started_at, seconds, meters) VALUES (1, 0, 600, 800),
+                                                                          (2, 1000, 600, 800)",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO intervals
+                 (session_id, started_at, ended_at, seconds, meters, avg_kmh, max_kmh,
+                  kcal, vest_kg)
+             VALUES (1, 0, 600, 600, 800, 4.8, 5.0, ?1, 8.0),
+                    (2, 1000, 1600, 600, 800, 4.8, 5.0, ?2, 0.0)",
+            params![old, LOAD.kcal(4.8, 600.0)],
+        )
+        .unwrap();
+        migrate(&mut c, &LOAD).unwrap();
+        // A second open finds version 2 and leaves the rows alone.
+        migrate(&mut c, &LOAD).unwrap();
+        let ss = sessions(&c).unwrap();
+        let kcal = |t| ss.iter().find(|s| s.started_at == t).unwrap().kcal;
+        assert!((kcal(0) - vest.kcal(4.8, 600.0)).abs() < 1e-9, "{}", kcal(0));
+        assert!((kcal(1000) - LOAD.kcal(4.8, 600.0)).abs() < 1e-9, "{}", kcal(1000));
     }
 }
