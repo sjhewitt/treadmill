@@ -37,6 +37,8 @@ pub struct Config {
     /// Belt incline in percent, for the calorie estimate. The machine
     /// misreports its incline over BLE, so it is set by hand.
     pub incline_pct: f64,
+    /// Appended to the menubar title while the vest is on. Empty hides it.
+    pub vest_icon: String,
 }
 
 impl Config {
@@ -66,6 +68,7 @@ impl Default for Config {
             weight_lb: 180.0,
             vest_lb: 0.0,
             incline_pct: 10.0,
+            vest_icon: "🦺".into(),
         }
     }
 }
@@ -109,6 +112,8 @@ vest_lb = 0
 # Belt incline in percent. The machine misreports its incline over BLE,
 # so set it by hand (10% is about 6 degrees).
 incline_pct = 10
+# Appended to the menubar title while the vest is on. "" hides it.
+vest_icon = "🦺"
 "#;
 
 pub fn path() -> PathBuf {
@@ -207,6 +212,19 @@ pub fn render_title(cfg: &Config, s: &Snapshot, target: Option<f64>) -> String {
     expand(tpl, s, target)
 }
 
+/// Append the vest icon while the vest counts toward the calorie estimate:
+/// the menu item is checked and `vest_lb` is above 0.
+pub fn with_vest(cfg: &Config, title: &str, vest_on: bool) -> String {
+    if cfg.vest_icon.is_empty() || cfg.load(vest_on).vest_kg <= 0.0 {
+        return title.to_string();
+    }
+    if title.is_empty() {
+        cfg.vest_icon.clone()
+    } else {
+        format!("{title} {}", cfg.vest_icon)
+    }
+}
+
 pub fn expand(tpl: &str, s: &Snapshot, target: Option<f64>) -> String {
     // The machine reports a stale speed while paused; show 0.
     let kmh = if s.belt == Belt::Running { s.kmh } else { 0.0 };
@@ -282,6 +300,19 @@ mod tests {
         assert_eq!(c.weight_lb, d.weight_lb);
         assert_eq!(c.vest_lb, d.vest_lb);
         assert_eq!(c.incline_pct, d.incline_pct);
+        assert_eq!(c.vest_icon, d.vest_icon);
+    }
+
+    #[test]
+    fn vest_icon_shows_only_when_vest_counts() {
+        let mut c: Config = toml::from_str("vest_lb = 20").unwrap();
+        assert_eq!(with_vest(&c, "🏃 2.8", true), "🏃 2.8 🦺");
+        assert_eq!(with_vest(&c, "🏃 2.8", false), "🏃 2.8");
+        c.vest_lb = 0.0;
+        assert_eq!(with_vest(&c, "🏃 2.8", true), "🏃 2.8");
+        c.vest_lb = 20.0;
+        c.vest_icon = String::new();
+        assert_eq!(with_vest(&c, "🏃 2.8", true), "🏃 2.8");
     }
 
     #[test]

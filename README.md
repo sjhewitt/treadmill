@@ -66,6 +66,7 @@ auto_reconnect = true                 # reconnect when the treadmill sleeps and 
 weight_lb = 180                       # body weight, for the calorie estimate
 vest_lb = 20                          # weighted vest; 0 disables the menu item
 incline_pct = 10                      # belt incline, for the calorie estimate
+vest_icon = "🦺"                      # added to the title while the vest is on; "" hides it
 ```
 
 `speeds` adds a menu section with one item per preset; click one to set that speed.
@@ -85,6 +86,7 @@ Set `vest_lb` to the weight of your vest.
 The "Weighted Vest (20 lb)" menu item then adds that weight to your body weight while it is checked.
 The vest adds to the cost of moving only: the resting part of the estimate (1 MET) uses body weight alone.
 The app keeps the check state in `~/.treadmill.state`, so it survives a restart.
+While the vest is on, the app adds `vest_icon` (🦺 by default) to the end of the menubar title, in every state.
 The recorder applies the load second by second, so putting the vest on mid-session counts only from then on.
 Changes to the weights apply to new data only; recorded calories do not change.
 

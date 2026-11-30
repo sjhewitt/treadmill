@@ -259,6 +259,10 @@ pub fn run() -> ! {
     let mut speed_sep: Option<PredefinedMenuItem> = None;
     let mut built_speeds: Vec<f64> = Vec::new();
     let mut built_vest: Option<f64> = None;
+    // The title from the templates, and the title on screen (with the vest
+    // icon). Handlers set `base_title`; the end of each loop pass shows it.
+    let mut base_title = String::new();
+    let mut shown_title: Option<String> = None;
     let mut stats_win: Option<StatsWindow> = None;
     let mut quitting = false;
 
@@ -287,11 +291,10 @@ pub fn run() -> ! {
         match event {
             // The tray icon must be created after the event loop starts.
             Event::NewEvents(StartCause::Init) => {
-                let title = config::expand(&cfg.get().title_connecting, &snap, None);
+                base_title = config::expand(&cfg.get().title_connecting, &snap, None);
                 tray = Some(
                     TrayIconBuilder::new()
                         .with_menu(Box::new(menu.clone()))
-                        .with_title(title)
                         .with_tooltip("Treadmill")
                         .build()
                         .expect("tray icon"),
@@ -311,11 +314,8 @@ pub fn run() -> ! {
                         if !c {
                             stopped_since = None;
                             snap = Snapshot::default();
-                            let title =
+                            base_title =
                                 config::expand(&cfg.get().title_connecting, &snap, None);
-                            if let Some(t) = &tray {
-                                t.set_title(Some(&title));
-                            }
                         }
                     }
                     Update::Speed(s) => {
@@ -346,10 +346,7 @@ pub fn run() -> ! {
                     Update::Enabled(v) => {
                         connect_item.set_checked(v);
                         if !v {
-                            let title = config::expand(&cfg.get().title_disabled, &snap, None);
-                            if let Some(t) = &tray {
-                                t.set_title(Some(&title));
-                            }
+                            base_title = config::expand(&cfg.get().title_disabled, &snap, None);
                         }
                     }
                 }
@@ -363,10 +360,7 @@ pub fn run() -> ! {
                         text += &format!(" → {t:.1}");
                     }
                     speed_item.set_text(&text);
-                    let title = config::render_title(cfg.get(), &snap, target);
-                    if let Some(t) = &tray {
-                        t.set_title(Some(&title));
-                    }
+                    base_title = config::render_title(cfg.get(), &snap, target);
                 }
             }
             Event::UserEvent(UiEvent::Menu(e)) => {
@@ -427,6 +421,14 @@ pub fn run() -> ! {
                 StatsWindow::close(&mut stats_win, elwt);
             }
             _ => {}
+        }
+        // Runs every pass, so a vest toggle or config edit shows at once.
+        if let Some(t) = &tray {
+            let title = config::with_vest(cfg.get(), &base_title, vest_item.is_checked());
+            if shown_title.as_ref() != Some(&title) {
+                t.set_title(Some(&title));
+                shown_title = Some(title);
+            }
         }
     })
 }
