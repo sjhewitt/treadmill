@@ -67,6 +67,8 @@ weight_lb = 180                       # body weight, for the calorie estimate
 vest_lb = 20                          # weighted vest; 0 disables the menu item
 incline_pct = 10                      # belt incline, for the calorie estimate
 vest_icon = "🦺"                      # added to the title while the vest is on; "" hides it
+pause_timers = [3, 5, 10, 20, 30]     # pause-timer presets in minutes; [] removes the submenu
+title_pause_timer = "⏲ {left}"        # added to the title while a pause timer runs; "" hides it
 ```
 
 `speeds` adds a menu section with one item per preset; click one to set that speed.
@@ -75,6 +77,18 @@ Leave the list empty (the default) for no section.
 
 Placeholders: `{speed}` mph, `{kmh}` km/h, `{time}` elapsed M:SS, `{dist}` meters, `{mi}` miles, `{hr}` bpm, `{kcal}` machine calorie count, `{target}` target speed (`→3.0`).
 A placeholder with no data renders as nothing, and the leftover gap collapses.
+
+### Pause timer
+
+The "Pause In" submenu has one item per preset in `pause_timers` (default 3, 5, 10, 20, and 30 minutes).
+Click one, and the app pauses the belt when that time is up.
+While the timer runs, the submenu reads "Pausing in 4:32", and the app adds `title_pause_timer` (`⏲ 4:32` by default) to the end of the menubar title.
+In `title_pause_timer`, `{left}` is the time left.
+Click another preset to start the timer again with that time, or click "Cancel Pause Timer" to stop it.
+
+The timer counts clock time, not belt time.
+When it ends, it pauses the belt only if the belt is running and the app is connected; otherwise it does nothing.
+Set `pause_timers = []` to remove the submenu.
 
 ### Calories and the weighted vest
 

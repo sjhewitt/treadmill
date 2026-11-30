@@ -39,6 +39,12 @@ pub struct Config {
     pub incline_pct: f64,
     /// Appended to the menubar title while the vest is on. Empty hides it.
     pub vest_icon: String,
+    /// Pause-timer presets shown in the "Pause In" submenu, in minutes.
+    /// An empty list removes the submenu.
+    pub pause_timers: Vec<f64>,
+    /// Appended to the menubar title while a pause timer runs. `{left}` is
+    /// the time left. Empty hides it.
+    pub title_pause_timer: String,
 }
 
 impl Config {
@@ -69,6 +75,8 @@ impl Default for Config {
             vest_lb: 0.0,
             incline_pct: 10.0,
             vest_icon: "🦺".into(),
+            pause_timers: vec![3.0, 5.0, 10.0, 20.0, 30.0],
+            title_pause_timer: "⏲ {left}".into(),
         }
     }
 }
@@ -114,6 +122,13 @@ vest_lb = 0
 incline_pct = 10
 # Appended to the menubar title while the vest is on. "" hides it.
 vest_icon = "🦺"
+
+# Pause-timer presets in minutes, shown in the "Pause In" submenu. Pick one
+# and the app pauses the belt when that time is up. [] removes the submenu.
+pause_timers = [3, 5, 10, 20, 30]
+# Appended to the menubar title while a pause timer runs; {left} is the
+# time left, e.g. 4:32. "" hides it.
+title_pause_timer = "⏲ {left}"
 "#;
 
 pub fn path() -> PathBuf {
@@ -215,13 +230,27 @@ pub fn render_title(cfg: &Config, s: &Snapshot, target: Option<f64>) -> String {
 /// Append the vest icon while the vest counts toward the calorie estimate:
 /// the menu item is checked and `vest_lb` is above 0.
 pub fn with_vest(cfg: &Config, title: &str, vest_on: bool) -> String {
-    if cfg.vest_icon.is_empty() || cfg.load(vest_on).vest_kg <= 0.0 {
+    if cfg.load(vest_on).vest_kg <= 0.0 {
         return title.to_string();
     }
-    if title.is_empty() {
-        cfg.vest_icon.clone()
-    } else {
-        format!("{title} {}", cfg.vest_icon)
+    append(title, &cfg.vest_icon)
+}
+
+/// Append the pause-timer countdown while a timer runs.
+pub fn with_timer(cfg: &Config, title: &str, secs_left: Option<u64>) -> String {
+    let Some(secs) = secs_left else {
+        return title.to_string();
+    };
+    let left = crate::fmt_hms(secs as i64);
+    append(title, &cfg.title_pause_timer.replace("{left}", &left))
+}
+
+/// Join with a space, and skip an empty part.
+fn append(title: &str, suffix: &str) -> String {
+    match (title.is_empty(), suffix.is_empty()) {
+        (_, true) => title.to_string(),
+        (true, false) => suffix.to_string(),
+        (false, false) => format!("{title} {suffix}"),
     }
 }
 
@@ -301,6 +330,19 @@ mod tests {
         assert_eq!(c.vest_lb, d.vest_lb);
         assert_eq!(c.incline_pct, d.incline_pct);
         assert_eq!(c.vest_icon, d.vest_icon);
+        assert_eq!(c.pause_timers, d.pause_timers);
+        assert_eq!(c.title_pause_timer, d.title_pause_timer);
+    }
+
+    #[test]
+    fn timer_countdown_shows_only_while_running() {
+        let mut c = Config::default();
+        assert_eq!(with_timer(&c, "🏃 2.8", Some(272)), "🏃 2.8 ⏲ 4:32");
+        assert_eq!(with_timer(&c, "🏃 2.8", Some(3900)), "🏃 2.8 ⏲ 1:05:00");
+        assert_eq!(with_timer(&c, "🏃 2.8", None), "🏃 2.8");
+        assert_eq!(with_timer(&c, "", Some(5)), "⏲ 0:05");
+        c.title_pause_timer = String::new();
+        assert_eq!(with_timer(&c, "🏃 2.8", Some(272)), "🏃 2.8");
     }
 
     #[test]

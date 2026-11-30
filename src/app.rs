@@ -15,7 +15,9 @@ use tao::platform::macos::{
 };
 use tao::window::{Window, WindowBuilder};
 use tokio::sync::mpsc;
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{
+    CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu,
+};
 use tray_icon::{TrayIcon, TrayIconBuilder};
 
 use crate::actor::{self, Belt, Cmd, CmdKind, Snapshot, Update};
@@ -142,6 +144,55 @@ fn sync_speed_menu(
     *built = speeds;
 }
 
+/// Rebuild the pause-timer presets (one item per duration, at the top of
+/// `sub`) when the configured list changes. The submenu sits after
+/// `anchor_id` while the list has items, and leaves the menu when it is empty.
+fn sync_pause_menu(
+    menu: &Menu,
+    anchor_id: &MenuId,
+    sub: &Submenu,
+    configured: &[f64],
+    items: &mut Vec<MenuItem>,
+    built: &mut Vec<f64>,
+) {
+    let mins: Vec<f64> = configured
+        .iter()
+        .copied()
+        .filter(|m| m.is_finite() && *m > 0.0)
+        .collect();
+    if *built == mins {
+        return;
+    }
+    for it in items.drain(..) {
+        let _ = sub.remove(&it);
+    }
+    if !built.is_empty() {
+        let _ = menu.remove(sub);
+    }
+    built.clear();
+    if mins.is_empty() {
+        return;
+    }
+    let anchor = menu.items().iter().position(|i| i.id() == anchor_id);
+    let Some(pos) = anchor.map(|p| p + 1) else {
+        return;
+    };
+    for (i, &m) in mins.iter().enumerate() {
+        let it = MenuItem::new(format!("{m} min"), true, None);
+        let _ = sub.insert(&it, i);
+        items.push(it);
+    }
+    let _ = menu.insert(sub, pos);
+    *built = mins;
+}
+
+/// Whole seconds until `deadline`, rounded up: a 3-minute timer reads 3:00
+/// at the start and ends when it reaches 0.
+fn secs_left(deadline: Instant, now: Instant) -> u64 {
+    let d = deadline.saturating_duration_since(now);
+    d.as_secs() + u64::from(d.subsec_nanos() > 0)
+}
+
 pub fn run() -> ! {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<Cmd>();
 
@@ -180,6 +231,12 @@ pub fn run() -> ! {
     let start_item = MenuItem::new("Start\t⌃⌥⌘S", false, None);
     let pause_item = MenuItem::new("Pause\t⌃⌥⌘P", false, None);
     let stop_item = MenuItem::new("Stop\t⌃⌥⌘X", false, None);
+    // The pause-timer presets go in at the top of this submenu.
+    let pause_in = Submenu::new("Pause In", true);
+    let cancel_pause_item = MenuItem::new("Cancel Pause Timer", false, None);
+    pause_in
+        .append_items(&[&PredefinedMenuItem::separator(), &cancel_pause_item])
+        .expect("build pause submenu");
     let up1_item = MenuItem::new("Faster +0.1\t⌃⌥⌘↑", false, None);
     let dn1_item = MenuItem::new("Slower −0.1\t⌃⌥⌘↓", false, None);
     let up5_item = MenuItem::new("Faster +0.5\t⌃⌥⌘→", false, None);
@@ -259,6 +316,11 @@ pub fn run() -> ! {
     let mut speed_sep: Option<PredefinedMenuItem> = None;
     let mut built_speeds: Vec<f64> = Vec::new();
     let mut built_vest: Option<f64> = None;
+    // The "Pause In" presets, and when the running pause timer ends.
+    let mut pause_presets: Vec<MenuItem> = Vec::new();
+    let mut built_pauses: Vec<f64> = Vec::new();
+    let mut pause_at: Option<Instant> = None;
+    let mut shown_pause_label = String::new();
     // The title from the templates, and the title on screen (with the vest
     // icon). Handlers set `base_title`; the end of each loop pass shows it.
     let mut base_title = String::new();
@@ -285,6 +347,19 @@ pub fn run() -> ! {
             &mut built_speeds,
         );
         sync_vest_item(&vest_item, cfg.get().vest_lb, &mut built_vest);
+        let pause_timers = cfg.get().pause_timers.clone();
+        sync_pause_menu(
+            &menu,
+            stop_item.id(),
+            &pause_in,
+            &pause_timers,
+            &mut pause_presets,
+            &mut built_pauses,
+        );
+        if built_pauses.is_empty() {
+            // No submenu, so no way to cancel: drop any running timer.
+            pause_at = None;
+        }
         let send = |kind: CmdKind| {
             let _ = cmd_tx.send(Cmd { kind, reply: None });
         };
@@ -393,6 +468,22 @@ pub fn run() -> ! {
                     } else {
                         CmdKind::StartAt(built_speeds[pos])
                     });
+                } else if let Some(pos) =
+                    pause_presets.iter().position(|it| it.id() == id)
+                {
+                    // A new preset replaces a running timer.
+                    let mins = built_pauses[pos];
+                    pause_at = Duration::try_from_secs_f64(mins * 60.0)
+                        .ok()
+                        .and_then(|d| Instant::now().checked_add(d));
+                    note_item.set_text(if pause_at.is_some() {
+                        format!("pausing the belt in {mins} min")
+                    } else {
+                        format!("{mins} min is too long for a pause timer")
+                    });
+                } else if id == cancel_pause_item.id() {
+                    pause_at = None;
+                    note_item.set_text("pause timer cancelled");
                 } else if id == connect_item.id() {
                     // The check item toggles itself on click; mirror its state.
                     send(CmdKind::SetEnabled(connect_item.is_checked()));
@@ -422,13 +513,58 @@ pub fn run() -> ! {
             }
             _ => {}
         }
+        // The pause timer ends here, not in a handler: this runs every pass.
+        // It pauses a running belt only; it does not reconnect to do so.
+        let now = Instant::now();
+        if pause_at.is_some_and(|d| now >= d) {
+            pause_at = None;
+            if !connected {
+                note_item.set_text("pause timer ended — not connected");
+            } else if snap.belt != Belt::Running {
+                note_item.set_text("pause timer ended — the belt was not running");
+            } else {
+                send(CmdKind::Pause);
+                note_item.set_text("pause timer ended — pausing the belt");
+            }
+        }
+        let left = pause_at.map(|d| secs_left(d, now));
+        let pause_label = match left {
+            Some(s) => format!("Pausing in {}", crate::fmt_hms(s as i64)),
+            None => "Pause In".to_string(),
+        };
+        if pause_label != shown_pause_label {
+            pause_in.set_text(&pause_label);
+            cancel_pause_item.set_enabled(left.is_some());
+            shown_pause_label = pause_label;
+        }
+        // Wake when the countdown next changes. That is at most 1 s away,
+        // so it replaces the 1 s wake set above.
+        if let (Some(d), Some(s), false) = (pause_at, left, quitting) {
+            *control_flow = ControlFlow::WaitUntil(d - Duration::from_secs(s - 1));
+        }
         // Runs every pass, so a vest toggle or config edit shows at once.
         if let Some(t) = &tray {
             let title = config::with_vest(cfg.get(), &base_title, vest_item.is_checked());
+            let title = config::with_timer(cfg.get(), &title, left);
             if shown_title.as_ref() != Some(&title) {
                 t.set_title(Some(&title));
                 shown_title = Some(title);
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secs_left_rounds_up() {
+        let now = Instant::now();
+        assert_eq!(secs_left(now + Duration::from_secs(180), now), 180);
+        assert_eq!(secs_left(now + Duration::from_millis(179_001), now), 180);
+        assert_eq!(secs_left(now + Duration::from_millis(1), now), 1);
+        assert_eq!(secs_left(now, now), 0);
+        assert_eq!(secs_left(now, now + Duration::from_secs(1)), 0);
+    }
 }
